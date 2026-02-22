@@ -67,6 +67,9 @@ struct Args {
     )]
     passphrase: Option<String>,
 
+    #[clap(long, global = true, help = "Emit structured logs in JSON format")]
+    json: bool,
+
     #[clap(subcommand)]
     subcommand: Cmd,
 }
@@ -266,15 +269,28 @@ fn ensure_parent_dir_exists(path: &str) -> anyhow::Result<()> {
 }
 
 fn init() -> Args {
+    let args = Args::parse();
+
     let filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::metadata::LevelFilter::INFO.into())
         .from_env_lossy()
         .add_directive("libsignal=error".parse().unwrap());
-    tracing_subscriber::fmt::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .init();
-    Args::parse()
+
+    if args.json {
+        tracing_subscriber::fmt::fmt()
+            .json()
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .with_env_filter(filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(filter)
+            .init();
+    }
+
+    args
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -1105,7 +1121,8 @@ fn parse_base64_profile_key(s: &str) -> anyhow::Result<ProfileKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_parent_dir_exists;
+    use super::{ensure_parent_dir_exists, Args};
+    use clap::Parser;
     use tempfile::tempdir;
 
     #[test]
@@ -1122,5 +1139,11 @@ mod tests {
         ensure_parent_dir_exists(&db_path).unwrap();
 
         assert!(tmp.path().join("a").join("b").is_dir());
+    }
+
+    #[test]
+    fn parses_global_json_flag() {
+        let args = Args::try_parse_from(["presage-cli", "--json", "whoami"]).unwrap();
+        assert!(args.json);
     }
 }
