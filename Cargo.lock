@@ -3184,6 +3184,7 @@ dependencies = [
  "presage",
  "presage-store-sqlite",
  "qr2term",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

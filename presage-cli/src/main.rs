@@ -1,6 +1,7 @@
 use std::convert::TryInto;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{anyhow, bail, Context as _};
@@ -39,6 +40,7 @@ use presage::{
     Manager,
 };
 use presage_store_sqlite::SqliteStore;
+use serde_json::json;
 use tempfile::Builder;
 use tempfile::TempDir;
 use tokio::{
@@ -48,6 +50,46 @@ use tokio::{
 use tracing::warn;
 use tracing::{debug, error, info};
 use url::Url;
+
+static JSON_OUTPUT: OnceLock<bool> = OnceLock::new();
+
+fn json_output_enabled() -> bool {
+    *JSON_OUTPUT.get().unwrap_or(&false)
+}
+
+fn render_output(json_mode: bool, stream: &str, message: &str) -> String {
+    if json_mode {
+        json!({"stream": stream, "message": message}).to_string()
+    } else {
+        message.to_string()
+    }
+}
+
+fn emit_stdout(message: String) {
+    ::std::println!("{}", render_output(json_output_enabled(), "stdout", &message));
+}
+
+fn emit_stderr(message: String) {
+    ::std::eprintln!("{}", render_output(json_output_enabled(), "stderr", &message));
+}
+
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        crate::emit_stdout(format!($($arg)*));
+    }};
+}
+
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        crate::emit_stderr(format!($($arg)*));
+    }};
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        crate::emit_stdout(format!($($arg)*));
+    }};
+}
 
 fn parse_service_id(input: &str) -> Result<ServiceId, clap::Error> {
     ServiceId::parse_from_service_id_string(input)
@@ -270,6 +312,7 @@ fn ensure_parent_dir_exists(path: &str) -> anyhow::Result<()> {
 
 fn init() -> Args {
     let args = Args::parse();
+    let _ = JSON_OUTPUT.set(args.json);
 
     let filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::metadata::LevelFilter::INFO.into())
@@ -1121,7 +1164,7 @@ fn parse_base64_profile_key(s: &str) -> anyhow::Result<ProfileKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_parent_dir_exists, Args};
+    use super::{ensure_parent_dir_exists, render_output, Args};
     use clap::Parser;
     use tempfile::tempdir;
 
@@ -1145,5 +1188,12 @@ mod tests {
     fn parses_global_json_flag() {
         let args = Args::try_parse_from(["presage-cli", "--json", "whoami"]).unwrap();
         assert!(args.json);
+    }
+
+    #[test]
+    fn renders_json_output_line() {
+        let line = render_output(true, "stdout", "hello");
+        assert!(line.contains("\"stream\":\"stdout\""));
+        assert!(line.contains("\"message\":\"hello\""));
     }
 }
