@@ -4,6 +4,7 @@ type AgentSessionLike = {
   newSession: () => Promise<boolean>;
   abort: () => Promise<void>;
   prompt: (text: string) => Promise<void>;
+  subscribe: (listener: (event: unknown) => void) => () => void;
   getLastAssistantText: () => string | null;
 };
 
