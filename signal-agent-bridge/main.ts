@@ -168,25 +168,22 @@ class AgentRuntime {
   }
 }
 
-async function withWorkingNotifications<T>(
+async function withTypingIndicator<T>(
   args: Args,
   log: Logger,
-  taskName: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  await sendSignal(args, `${taskName}: started`, log);
+  await sendSignal(args, "is typing...", log);
   const timer = setInterval(() => {
-    void sendSignal(args, `${taskName}: still working...`, log);
+    void sendSignal(args, "is typing...", log);
   }, args.workNotifyMs);
 
   try {
     const result = await fn();
     clearInterval(timer);
-    await sendSignal(args, `${taskName}: completed`, log);
     return result;
   } catch (error) {
     clearInterval(timer);
-    await sendSignal(args, `${taskName}: failed`, log);
     throw error;
   }
 }
@@ -217,7 +214,7 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
     const listPath = suffix ? resolve(runtime.getCwd(), suffix) : runtime.getCwd();
     log.info("Handling /ls", { listPath });
 
-    await withWorkingNotifications(args, log, "ls", async () => {
+    await withTypingIndicator(args, log, async () => {
       const res = await run("ls", ["-la", listPath], runtime.getCwd());
       await sendSignal(args, (res.stdout || res.stderr || "(no output)").trim(), log);
       await runtime.resetSession();
@@ -227,7 +224,7 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
   }
 
   log.info("Handling prompt", { preview: text.slice(0, 80) });
-  const reply = await withWorkingNotifications(args, log, "agent", async () => runtime.prompt(text));
+  const reply = await withTypingIndicator(args, log, async () => runtime.prompt(text));
   await sendSignal(args, reply, log);
 }
 
