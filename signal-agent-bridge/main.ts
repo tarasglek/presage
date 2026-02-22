@@ -182,18 +182,26 @@ class AgentRuntime {
       unsubscribe = this.session.subscribe((event: unknown) => {
         const e = event as {
           type?: string;
-          toolCall?: { tool?: { name?: string } };
-          toolResult?: { tool?: { name?: string } };
-          thinking?: { type?: string };
+          toolCallId?: string;
+          toolName?: string;
+          assistantMessageEvent?: {
+            type?: string;
+            toolCall?: { name?: string };
+          };
         };
 
         let line: string | null = null;
-        if (e.type === "tool_call") {
-          line = `working: calling tool ${e.toolCall?.tool?.name ?? "unknown"}`;
-        } else if (e.type === "tool_result") {
-          line = `working: finished tool ${e.toolResult?.tool?.name ?? "unknown"}`;
-        } else if (e.type === "thinking_start") {
-          line = "working: thinking";
+
+        if (e.type === "tool_execution_start") {
+          line = `working: tool start ${e.toolName ?? e.toolCallId ?? "unknown"}`;
+        } else if (e.type === "tool_execution_end") {
+          line = `working: tool end ${e.toolName ?? e.toolCallId ?? "unknown"}`;
+        } else if (e.type === "message_update") {
+          const msgEvent = e.assistantMessageEvent;
+          if (msgEvent?.type === "thinking_start") line = "working: thinking";
+          else if (msgEvent?.type === "toolcall_start") {
+            line = `working: preparing tool ${msgEvent.toolCall?.name ?? "unknown"}`;
+          }
         }
 
         if (!line) return;
