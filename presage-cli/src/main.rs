@@ -73,6 +73,10 @@ fn emit_stderr(message: String) {
     ::std::eprintln!("{}", render_output(json_output_enabled(), "stderr", &message));
 }
 
+fn emit_json(value: serde_json::Value) {
+    ::std::println!("{}", value);
+}
+
 macro_rules! println {
     ($($arg:tt)*) => {{
         crate::emit_stdout(format!($($arg)*));
@@ -546,6 +550,11 @@ async fn print_message<S: Store>(
         Sent(&'a Thread, String),
     }
 
+    enum Peer {
+        Contact(String),
+        Group(String),
+    }
+
     if let Some(msg) = match &content.body {
         ContentBody::NullMessage(_) => Some(Msg::Received(
             &thread,
@@ -612,27 +621,61 @@ async fn print_message<S: Store>(
         )),
     } {
         let ts = content.timestamp();
-        let (prefix, body) = match msg {
+        let (direction, peer, prefix, body) = match msg {
             Msg::Received(Thread::Contact(sender), body) => {
                 let contact = format_contact(sender, manager).await;
-                (format!("From {contact} @ {ts}: "), body)
+                (
+                    "received",
+                    Peer::Contact(contact.clone()),
+                    format!("From {contact} @ {ts}: "),
+                    body,
+                )
             }
             Msg::Sent(Thread::Contact(recipient), body) => {
                 let contact = format_contact(recipient, manager).await;
-                (format!("To {contact} @ {ts}"), body)
+                (
+                    "sent",
+                    Peer::Contact(contact.clone()),
+                    format!("To {contact} @ {ts}"),
+                    body,
+                )
             }
             Msg::Received(Thread::Group(key), body) => {
                 let sender = format_contact(&content.metadata.sender, manager).await;
                 let group = format_group(*key, manager).await;
-                (format!("From {sender} to group {group} @ {ts}: "), body)
+                (
+                    "received",
+                    Peer::Group(group.clone()),
+                    format!("From {sender} to group {group} @ {ts}: "),
+                    body,
+                )
             }
             Msg::Sent(Thread::Group(key), body) => {
                 let group = format_group(*key, manager).await;
-                (format!("To group {group} @ {ts}"), body)
+                (
+                    "sent",
+                    Peer::Group(group.clone()),
+                    format!("To group {group} @ {ts}"),
+                    body,
+                )
             }
         };
 
-        println!("{prefix} / {body}");
+        if json_output_enabled() {
+            let thread = match &peer {
+                Peer::Contact(contact) => json!({"kind": "contact", "name": contact}),
+                Peer::Group(group) => json!({"kind": "group", "name": group}),
+            };
+            emit_json(json!({
+                "type": "message",
+                "direction": direction,
+                "timestamp": ts,
+                "thread": thread,
+                "text": body,
+            }));
+        } else {
+            println!("{prefix} / {body}");
+        }
 
         if notifications {
             if let Err(error) = Notification::new()
