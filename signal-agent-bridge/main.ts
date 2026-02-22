@@ -184,6 +184,9 @@ class AgentRuntime {
           type?: string;
           toolCallId?: string;
           toolName?: string;
+          args?: Record<string, unknown>;
+          result?: unknown;
+          isError?: boolean;
           assistantMessageEvent?: {
             type?: string;
             toolCall?: { name?: string };
@@ -193,14 +196,26 @@ class AgentRuntime {
         let line: string | null = null;
 
         if (e.type === "tool_execution_start") {
-          line = `working: tool start ${e.toolName ?? e.toolCallId ?? "unknown"}`;
+          if (e.toolName === "bash" && typeof e.args?.command === "string") {
+            line = `tool:bash start command=${e.args.command}`;
+          } else {
+            const args = e.args ? JSON.stringify(e.args) : "{}";
+            line = `tool:${e.toolName ?? "unknown"} start args=${args}`;
+          }
+        } else if (e.type === "tool_execution_update") {
+          line = `tool:${e.toolName ?? "unknown"} update`;
         } else if (e.type === "tool_execution_end") {
-          line = `working: tool end ${e.toolName ?? e.toolCallId ?? "unknown"}`;
+          const status = e.isError ? "error" : "ok";
+          if (e.toolName === "bash") {
+            line = `tool:bash end status=${status}`;
+          } else {
+            line = `tool:${e.toolName ?? "unknown"} end status=${status}`;
+          }
         } else if (e.type === "message_update") {
           const msgEvent = e.assistantMessageEvent;
-          if (msgEvent?.type === "thinking_start") line = "working: thinking";
+          if (msgEvent?.type === "thinking_start") line = "thinking:start";
           else if (msgEvent?.type === "toolcall_start") {
-            line = `working: preparing tool ${msgEvent.toolCall?.name ?? "unknown"}`;
+            line = `thinking:toolcall ${msgEvent.toolCall?.name ?? "unknown"}`;
           }
         }
 
