@@ -112,6 +112,17 @@ function isTypingNotification(text: string): boolean {
   return trimmed === "is typing..." || trimmed.endsWith(" is typing...") || trimmed === "/ is typing...";
 }
 
+function isReceiptOrSystemMessage(text: string): boolean {
+  const trimmed = text.trim().toLowerCase();
+  return (
+    trimmed.startsWith("got delivery receipt") ||
+    trimmed.startsWith("got read receipt") ||
+    trimmed.startsWith("got viewed receipt") ||
+    trimmed.startsWith("got contacts synchronization") ||
+    trimmed.startsWith("done with synchronization")
+  );
+}
+
 function incomingFromTarget(line: string, targetUuid: string): { timestamp: number; text: string } | null {
   let parsed: PresageEvent;
   try {
@@ -124,7 +135,7 @@ function incomingFromTarget(line: string, targetUuid: string): { timestamp: numb
   if (!parsed.text || typeof parsed.text !== "string") return null;
   if (typeof parsed.timestamp !== "number") return null;
   const text = parsed.text.trim();
-  if (!text || isTypingNotification(text)) return null;
+  if (!text || isTypingNotification(text) || isReceiptOrSystemMessage(text)) return null;
   return { timestamp: parsed.timestamp, text };
 }
 
@@ -241,7 +252,6 @@ async function main() {
 
   const runtime = new AgentRuntime(args.cwd);
   await runtime.init();
-  await sendSignal(args, `Signal bridge online in ${runtime.getCwd()}`, log);
 
   const seen = new Set<number>();
   while (true) {
