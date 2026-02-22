@@ -77,6 +77,14 @@ fn emit_json(value: serde_json::Value) {
     ::std::println!("{}", value);
 }
 
+fn contact_json(name: Option<&str>, uuid: &str) -> serde_json::Value {
+    json!({"kind": "contact", "name": name, "uuid": uuid})
+}
+
+fn group_json(name: &str) -> serde_json::Value {
+    json!({"kind": "group", "name": name})
+}
+
 macro_rules! println {
     ($($arg:tt)*) => {{
         crate::emit_stdout(format!($($arg)*));
@@ -522,16 +530,18 @@ async fn print_message<S: Store>(
         }
     }
 
-    async fn format_contact<S: Store>(id: &ServiceId, manager: &Manager<S, Registered>) -> String {
-        manager
+    async fn format_contact<S: Store>(
+        id: &ServiceId,
+        manager: &Manager<S, Registered>,
+    ) -> (Option<String>, String) {
+        let name = manager
             .store()
             .contact_by_id(id)
             .await
             .ok()
             .flatten()
-            .filter(|c| !c.name.is_empty())
-            .map(|c| format!("{}: {}", c.name, id.service_id_string()))
-            .unwrap_or_else(|| id.service_id_string())
+            .and_then(|c| if c.name.is_empty() { None } else { Some(c.name) });
+        (name, id.service_id_string())
     }
 
     async fn format_group<S: Store>(key: [u8; 32], manager: &Manager<S, Registered>) -> String {
@@ -551,8 +561,8 @@ async fn print_message<S: Store>(
     }
 
     enum Peer {
-        Contact(String),
-        Group(String),
+        Contact { name: Option<String>, uuid: String },
+        Group { name: String },
     }
 
     if let Some(msg) = match &content.body {
@@ -623,30 +633,45 @@ async fn print_message<S: Store>(
         let ts = content.timestamp();
         let (direction, peer, prefix, body) = match msg {
             Msg::Received(Thread::Contact(sender), body) => {
-                let contact = format_contact(sender, manager).await;
+                let (name, uuid) = format_contact(sender, manager).await;
+                let display = name
+                    .as_ref()
+                    .map(|n| format!("{n}: {uuid}"))
+                    .unwrap_or_else(|| uuid.clone());
                 (
                     "received",
-                    Peer::Contact(contact.clone()),
-                    format!("From {contact} @ {ts}: "),
+                    Peer::Contact { name, uuid },
+                    format!("From {display} @ {ts}: "),
                     body,
                 )
             }
             Msg::Sent(Thread::Contact(recipient), body) => {
-                let contact = format_contact(recipient, manager).await;
+                let (name, uuid) = format_contact(recipient, manager).await;
+                let display = name
+                    .as_ref()
+                    .map(|n| format!("{n}: {uuid}"))
+                    .unwrap_or_else(|| uuid.clone());
                 (
                     "sent",
-                    Peer::Contact(contact.clone()),
-                    format!("To {contact} @ {ts}"),
+                    Peer::Contact { name, uuid },
+                    format!("To {display} @ {ts}"),
                     body,
                 )
             }
             Msg::Received(Thread::Group(key), body) => {
-                let sender = format_contact(&content.metadata.sender, manager).await;
+                let (sender_name, sender_uuid) =
+                    format_contact(&content.metadata.sender, manager).await;
+                let sender_display = sender_name
+                    .as_ref()
+                    .map(|n| format!("{n}: {sender_uuid}"))
+                    .unwrap_or_else(|| sender_uuid.clone());
                 let group = format_group(*key, manager).await;
                 (
                     "received",
-                    Peer::Group(group.clone()),
-                    format!("From {sender} to group {group} @ {ts}: "),
+                    Peer::Group {
+                        name: group.clone(),
+                    },
+                    format!("From {sender_display} to group {group} @ {ts}: "),
                     body,
                 )
             }
@@ -654,7 +679,9 @@ async fn print_message<S: Store>(
                 let group = format_group(*key, manager).await;
                 (
                     "sent",
-                    Peer::Group(group.clone()),
+                    Peer::Group {
+                        name: group.clone(),
+                    },
                     format!("To group {group} @ {ts}"),
                     body,
                 )
@@ -663,8 +690,8 @@ async fn print_message<S: Store>(
 
         if json_output_enabled() {
             let thread = match &peer {
-                Peer::Contact(contact) => json!({"kind": "contact", "name": contact}),
-                Peer::Group(group) => json!({"kind": "group", "name": group}),
+                Peer::Contact { name, uuid } => contact_json(name.as_deref(), uuid),
+                Peer::Group { name } => group_json(name),
             };
             emit_json(json!({
                 "type": "message",
@@ -1207,7 +1234,7 @@ fn parse_base64_profile_key(s: &str) -> anyhow::Result<ProfileKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_parent_dir_exists, render_output, Args};
+    use super::{contact_json, ensure_parent_dir_exists, render_output, Args};
     use clap::Parser;
     use tempfile::tempdir;
 
@@ -1238,5 +1265,13 @@ mod tests {
         let line = render_output(true, "stdout", "hello");
         assert!(line.contains("\"stream\":\"stdout\""));
         assert!(line.contains("\"message\":\"hello\""));
+    }
+
+    #[test]
+    fn contact_schema_has_name_and_uuid() {
+        let contact = contact_json(Some("Taras Glek"), "0646f766-ba7e-4241-a566-7a97fe67571e");
+        assert_eq!(contact["kind"], "contact");
+        assert_eq!(contact["name"], "Taras Glek");
+        assert_eq!(contact["uuid"], "0646f766-ba7e-4241-a566-7a97fe67571e");
     }
 }
