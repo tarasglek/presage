@@ -22,7 +22,6 @@ type Args = {
   pollMs: number;
   cwd: string;
   logLevel: LogLevel;
-  workNotifyMs: number;
 };
 
 type PresageEvent = {
@@ -76,8 +75,6 @@ function parseArgs(argv: string[]): Args {
   let pollMs = 1200;
   let cwd = Deno.cwd();
   let logLevel: LogLevel = "info";
-  let workNotifyMs = 15000;
-
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--uuid" && i + 1 < argv.length) uuid = argv[++i];
@@ -85,17 +82,16 @@ function parseArgs(argv: string[]): Args {
     else if (arg === "--poll-ms" && i + 1 < argv.length) pollMs = Number(argv[++i]);
     else if (arg === "--cwd" && i + 1 < argv.length) cwd = resolve(argv[++i]);
     else if (arg === "--log-level" && i + 1 < argv.length) logLevel = parseLogLevel(argv[++i]);
-    else if (arg === "--work-notify-ms" && i + 1 < argv.length) workNotifyMs = Number(argv[++i]);
   }
 
   if (!uuid || !presage) {
     console.error(
-      "Usage: deno run -A main.ts --uuid <uuid> --presage <path> [--poll-ms 1200] [--cwd <dir>] [--log-level info] [--work-notify-ms 15000]",
+      "Usage: deno run -A main.ts --uuid <uuid> --presage <path> [--poll-ms 1200] [--cwd <dir>] [--log-level info]",
     );
     Deno.exit(1);
   }
 
-  return { uuid, presage, pollMs, cwd, logLevel, workNotifyMs };
+  return { uuid, presage, pollMs, cwd, logLevel };
 }
 
 async function run(command: string, args: string[], cwd?: string): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -196,26 +192,6 @@ class AgentRuntime {
   }
 }
 
-async function withTypingIndicator<T>(
-  args: Args,
-  log: Logger,
-  fn: () => Promise<T>,
-): Promise<T> {
-  await sendSignal(args, "is typing...", log);
-  const timer = setInterval(() => {
-    void sendSignal(args, "is typing...", log);
-  }, args.workNotifyMs);
-
-  try {
-    const result = await fn();
-    clearInterval(timer);
-    return result;
-  } catch (error) {
-    clearInterval(timer);
-    throw error;
-  }
-}
-
 async function handleCommand(text: string, runtime: AgentRuntime, args: Args, log: Logger): Promise<void> {
   if (text === "/abort") {
     log.info("Handling /abort");
@@ -242,17 +218,15 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
     const listPath = suffix ? resolve(runtime.getCwd(), suffix) : runtime.getCwd();
     log.info("Handling /ls", { listPath });
 
-    await withTypingIndicator(args, log, async () => {
-      const res = await run("ls", ["-la", listPath], runtime.getCwd());
-      await sendSignal(args, (res.stdout || res.stderr || "(no output)").trim(), log);
-      await runtime.resetSession();
-      await sendSignal(args, "History reset after /ls.", log);
-    });
+    const res = await run("ls", ["-la", listPath], runtime.getCwd());
+    await sendSignal(args, (res.stdout || res.stderr || "(no output)").trim(), log);
+    await runtime.resetSession();
+    await sendSignal(args, "History reset after /ls.", log);
     return;
   }
 
   log.info("Handling prompt", { preview: text.slice(0, 80) });
-  const reply = await withTypingIndicator(args, log, async () => runtime.prompt(text));
+  const reply = await runtime.prompt(text);
   await sendSignal(args, reply, log);
 }
 
