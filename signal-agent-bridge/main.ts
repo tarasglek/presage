@@ -174,8 +174,32 @@ class AgentRuntime {
     await this.session.abort();
   }
 
-  async prompt(text: string): Promise<string> {
-    await this.session.prompt(text);
+  async prompt(text: string, onIntermediate?: (chunk: string) => Promise<void>): Promise<string> {
+    let unsubscribe: (() => void) | undefined;
+    let intermediateQueue = Promise.resolve();
+
+    if (onIntermediate) {
+      unsubscribe = this.session.subscribe((event: unknown) => {
+        const e = event as {
+          type?: string;
+          assistantMessageEvent?: { type?: string; delta?: string };
+        };
+        if (e.type !== "message_update") return;
+        if (e.assistantMessageEvent?.type !== "text_delta") return;
+        const delta = e.assistantMessageEvent.delta;
+        if (!delta) return;
+
+        intermediateQueue = intermediateQueue.then(() => onIntermediate(delta));
+      });
+    }
+
+    try {
+      await this.session.prompt(text);
+      await intermediateQueue;
+    } finally {
+      unsubscribe?.();
+    }
+
     const last = this.session.getLastAssistantText();
     return last ?? "(no assistant text)";
   }
@@ -227,7 +251,9 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
   }
 
   log.info("Handling prompt", { preview: text.slice(0, 80) });
-  const reply = await runtime.prompt(text);
+  const reply = await runtime.prompt(text, async (chunk) => {
+    await sendSignal(args, chunk, log);
+  });
   await sendSignal(args, reply, log);
 }
 
