@@ -1,5 +1,11 @@
-import { createAgentSession, type AgentSession } from "@mariozechner/pi-coding-agent";
 import { resolve } from "node:path";
+
+type AgentSessionLike = {
+  newSession: () => Promise<boolean>;
+  abort: () => Promise<void>;
+  prompt: (text: string) => Promise<void>;
+  getLastAssistantText: () => string | null;
+};
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -20,7 +26,10 @@ type Args = {
 };
 
 type PresageEvent = {
+  schema?: string;
   type?: string;
+  event?: string;
+  kind?: string;
   direction?: string;
   timestamp?: number;
   text?: string;
@@ -107,40 +116,47 @@ async function sendSignal(args: Args, message: string, log?: Logger): Promise<vo
   }
 }
 
-function isTypingNotification(text: string): boolean {
-  const trimmed = text.trim().toLowerCase();
-  return trimmed === "is typing..." || trimmed.endsWith(" is typing...") || trimmed === "/ is typing...";
+const IGNORE_PREFIXES = [
+  "got delivery receipt",
+  "got read receipt",
+  "got viewed receipt",
+  "got contacts synchronization",
+  "done with synchronization",
+] as const;
+
+export function classifyIncomingText(text: string): "message" | "ignore" {
+  const normalized = text.trim().toLowerCase();
+  if (!normalized) return "ignore";
+  if (normalized === "is typing..." || normalized.endsWith(" is typing...") || normalized === "/ is typing...") {
+    return "ignore";
+  }
+  if (IGNORE_PREFIXES.some((prefix) => normalized.startsWith(prefix))) {
+    return "ignore";
+  }
+  return "message";
 }
 
-function isReceiptOrSystemMessage(text: string): boolean {
-  const trimmed = text.trim().toLowerCase();
-  return (
-    trimmed.startsWith("got delivery receipt") ||
-    trimmed.startsWith("got read receipt") ||
-    trimmed.startsWith("got viewed receipt") ||
-    trimmed.startsWith("got contacts synchronization") ||
-    trimmed.startsWith("done with synchronization")
-  );
-}
-
-function incomingFromTarget(line: string, targetUuid: string): { timestamp: number; text: string } | null {
+export function incomingFromTarget(line: string, targetUuid: string): { timestamp: number; text: string } | null {
   let parsed: PresageEvent;
   try {
     parsed = JSON.parse(line) as PresageEvent;
   } catch {
     return null;
   }
-  if (parsed.type !== "message" || parsed.direction !== "received") return null;
+  if (parsed.schema !== "presage-cli.v1") return null;
+  if (parsed.type !== "event" || parsed.event !== "message") return null;
+  if (parsed.kind !== "data_message") return null;
+  if (parsed.direction !== "received") return null;
   if (parsed.thread?.kind !== "contact" || parsed.thread.uuid !== targetUuid) return null;
   if (!parsed.text || typeof parsed.text !== "string") return null;
   if (typeof parsed.timestamp !== "number") return null;
   const text = parsed.text.trim();
-  if (!text || isTypingNotification(text) || isReceiptOrSystemMessage(text)) return null;
+  if (classifyIncomingText(text) !== "message") return null;
   return { timestamp: parsed.timestamp, text };
 }
 
 class AgentRuntime {
-  private session!: AgentSession;
+  private session!: AgentSessionLike;
   private cwd: string;
 
   constructor(cwd: string) {
@@ -148,8 +164,9 @@ class AgentRuntime {
   }
 
   async init() {
+    const { createAgentSession } = await import("@mariozechner/pi-coding-agent");
     const created = await createAgentSession({ cwd: this.cwd });
-    this.session = created.session;
+    this.session = created.session as AgentSessionLike;
   }
 
   async resetSession() {
