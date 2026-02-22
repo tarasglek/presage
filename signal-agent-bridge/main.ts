@@ -1,0 +1,277 @@
+import { createAgentSession, type AgentSession } from "@mariozechner/pi-coding-agent";
+import { resolve } from "node:path";
+
+type LogLevel = "debug" | "info" | "warn" | "error";
+
+const LOG_RANK: Record<LogLevel, number> = {
+  debug: 10,
+  info: 20,
+  warn: 30,
+  error: 40,
+};
+
+type Args = {
+  uuid: string;
+  presage: string;
+  pollMs: number;
+  cwd: string;
+  logLevel: LogLevel;
+  workNotifyMs: number;
+};
+
+type PresageEvent = {
+  type?: string;
+  direction?: string;
+  timestamp?: number;
+  text?: string;
+  thread?: { kind?: string; uuid?: string; name?: string | null };
+};
+
+class Logger {
+  constructor(private level: LogLevel) {}
+
+  private enabled(level: LogLevel): boolean {
+    return LOG_RANK[level] >= LOG_RANK[this.level];
+  }
+
+  private out(level: LogLevel, message: string, meta?: Record<string, unknown>) {
+    if (!this.enabled(level)) return;
+    const prefix = `[${new Date().toISOString()}] ${level.toUpperCase()}`;
+    if (meta) console.log(prefix, message, JSON.stringify(meta));
+    else console.log(prefix, message);
+  }
+
+  debug(message: string, meta?: Record<string, unknown>) {
+    this.out("debug", message, meta);
+  }
+  info(message: string, meta?: Record<string, unknown>) {
+    this.out("info", message, meta);
+  }
+  warn(message: string, meta?: Record<string, unknown>) {
+    this.out("warn", message, meta);
+  }
+  error(message: string, meta?: Record<string, unknown>) {
+    this.out("error", message, meta);
+  }
+}
+
+function parseLogLevel(value: string | undefined): LogLevel {
+  if (!value) return "info";
+  if (value === "debug" || value === "info" || value === "warn" || value === "error") return value;
+  return "info";
+}
+
+function parseArgs(argv: string[]): Args {
+  let uuid = "";
+  let presage = "";
+  let pollMs = 1200;
+  let cwd = Deno.cwd();
+  let logLevel: LogLevel = "info";
+  let workNotifyMs = 15000;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--uuid" && i + 1 < argv.length) uuid = argv[++i];
+    else if (arg === "--presage" && i + 1 < argv.length) presage = argv[++i];
+    else if (arg === "--poll-ms" && i + 1 < argv.length) pollMs = Number(argv[++i]);
+    else if (arg === "--cwd" && i + 1 < argv.length) cwd = resolve(argv[++i]);
+    else if (arg === "--log-level" && i + 1 < argv.length) logLevel = parseLogLevel(argv[++i]);
+    else if (arg === "--work-notify-ms" && i + 1 < argv.length) workNotifyMs = Number(argv[++i]);
+  }
+
+  if (!uuid || !presage) {
+    console.error(
+      "Usage: deno run -A main.ts --uuid <uuid> --presage <path> [--poll-ms 1200] [--cwd <dir>] [--log-level info] [--work-notify-ms 15000]",
+    );
+    Deno.exit(1);
+  }
+
+  return { uuid, presage, pollMs, cwd, logLevel, workNotifyMs };
+}
+
+async function run(command: string, args: string[], cwd?: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = new Deno.Command(command, { args, cwd, stdout: "piped", stderr: "piped" }).spawn();
+  const [status, stdout, stderr] = await Promise.all([
+    child.status,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  return { code: status.code, stdout, stderr };
+}
+
+async function sendSignal(args: Args, message: string, log?: Logger): Promise<void> {
+  const payload = message.length > 3500 ? `${message.slice(0, 3500)}\n...[truncated]` : message;
+  const result = await run(args.presage, ["send", "--uuid", args.uuid, "--message", payload]);
+  if (result.code !== 0) {
+    log?.warn("Failed sending signal message", { stderr: result.stderr, stdout: result.stdout });
+  }
+}
+
+function isTypingNotification(text: string): boolean {
+  const trimmed = text.trim().toLowerCase();
+  return trimmed === "is typing..." || trimmed.endsWith(" is typing...") || trimmed === "/ is typing...";
+}
+
+function incomingFromTarget(line: string, targetUuid: string): { timestamp: number; text: string } | null {
+  let parsed: PresageEvent;
+  try {
+    parsed = JSON.parse(line) as PresageEvent;
+  } catch {
+    return null;
+  }
+  if (parsed.type !== "message" || parsed.direction !== "received") return null;
+  if (parsed.thread?.kind !== "contact" || parsed.thread.uuid !== targetUuid) return null;
+  if (!parsed.text || typeof parsed.text !== "string") return null;
+  if (typeof parsed.timestamp !== "number") return null;
+  const text = parsed.text.trim();
+  if (!text || isTypingNotification(text)) return null;
+  return { timestamp: parsed.timestamp, text };
+}
+
+class AgentRuntime {
+  private session!: AgentSession;
+  private cwd: string;
+
+  constructor(cwd: string) {
+    this.cwd = cwd;
+  }
+
+  async init() {
+    const created = await createAgentSession({ cwd: this.cwd });
+    this.session = created.session;
+  }
+
+  async resetSession() {
+    await this.session.newSession();
+  }
+
+  async abort() {
+    await this.session.abort();
+  }
+
+  async prompt(text: string): Promise<string> {
+    await this.session.prompt(text);
+    const last = this.session.getLastAssistantText();
+    return last ?? "(no assistant text)";
+  }
+
+  async setCwd(path: string) {
+    const next = resolve(this.cwd, path);
+    const stat = await Deno.stat(next);
+    if (!stat.isDirectory) throw new Error("not a directory");
+    this.cwd = next;
+    await this.init();
+  }
+
+  getCwd() {
+    return this.cwd;
+  }
+}
+
+async function withWorkingNotifications<T>(
+  args: Args,
+  log: Logger,
+  taskName: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  await sendSignal(args, `${taskName}: started`, log);
+  const timer = setInterval(() => {
+    void sendSignal(args, `${taskName}: still working...`, log);
+  }, args.workNotifyMs);
+
+  try {
+    const result = await fn();
+    clearInterval(timer);
+    await sendSignal(args, `${taskName}: completed`, log);
+    return result;
+  } catch (error) {
+    clearInterval(timer);
+    await sendSignal(args, `${taskName}: failed`, log);
+    throw error;
+  }
+}
+
+async function handleCommand(text: string, runtime: AgentRuntime, args: Args, log: Logger): Promise<void> {
+  if (text === "/abort") {
+    log.info("Handling /abort");
+    await runtime.abort();
+    await sendSignal(args, "Aborted.", log);
+    return;
+  }
+  if (text === "/new") {
+    log.info("Handling /new");
+    await runtime.resetSession();
+    await sendSignal(args, "Started new session (history cleared).", log);
+    return;
+  }
+  if (text.startsWith("/cd ")) {
+    const requested = text.slice(4).trim();
+    log.info("Handling /cd", { requested });
+    await runtime.setCwd(requested);
+    await runtime.resetSession();
+    await sendSignal(args, `Changed directory to ${runtime.getCwd()} and reset history.`, log);
+    return;
+  }
+  if (text.startsWith("/ls")) {
+    const suffix = text.slice(3).trim();
+    const listPath = suffix ? resolve(runtime.getCwd(), suffix) : runtime.getCwd();
+    log.info("Handling /ls", { listPath });
+
+    await withWorkingNotifications(args, log, "ls", async () => {
+      const res = await run("ls", ["-la", listPath], runtime.getCwd());
+      await sendSignal(args, (res.stdout || res.stderr || "(no output)").trim(), log);
+      await runtime.resetSession();
+      await sendSignal(args, "History reset after /ls.", log);
+    });
+    return;
+  }
+
+  log.info("Handling prompt", { preview: text.slice(0, 80) });
+  const reply = await withWorkingNotifications(args, log, "agent", async () => runtime.prompt(text));
+  await sendSignal(args, reply, log);
+}
+
+async function syncLines(presage: string): Promise<string[]> {
+  const result = await run(presage, ["--json", "sync", "-q"]);
+  if (result.code !== 0) throw new Error(result.stderr || result.stdout || "presage sync failed");
+  return result.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+}
+
+async function main() {
+  const args = parseArgs(Deno.args);
+  const log = new Logger(args.logLevel);
+  log.info("Starting signal bridge", { uuid: args.uuid, presage: args.presage, cwd: args.cwd, pollMs: args.pollMs });
+
+  const runtime = new AgentRuntime(args.cwd);
+  await runtime.init();
+  await sendSignal(args, `Signal bridge online in ${runtime.getCwd()}`, log);
+
+  const seen = new Set<number>();
+  while (true) {
+    try {
+      log.debug("Sync cycle start");
+      const lines = await syncLines(args.presage);
+      let accepted = 0;
+      for (const line of lines) {
+        const msg = incomingFromTarget(line, args.uuid);
+        if (!msg) continue;
+        if (seen.has(msg.timestamp)) {
+          log.debug("Skipping duplicate message", { timestamp: msg.timestamp });
+          continue;
+        }
+        seen.add(msg.timestamp);
+        accepted++;
+        log.info("Accepted incoming message", { timestamp: msg.timestamp, textPreview: msg.text.slice(0, 80) });
+        await handleCommand(msg.text, runtime, args, log);
+      }
+      log.debug("Sync cycle end", { lines: lines.length, accepted });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.error("Bridge loop error", { message });
+      await sendSignal(args, `Bridge error: ${message}`, log);
+    }
+    await new Promise((r) => setTimeout(r, args.pollMs));
+  }
+}
+
+if (import.meta.main) await main();
