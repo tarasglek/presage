@@ -269,6 +269,12 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
     await sendSignal(args, `Changed directory to ${runtime.getCwd()} and reset history.`, log);
     return;
   }
+  if (text === "/pwd") {
+    log.info("Handling /pwd");
+    await sendSignal(args, runtime.getCwd(), log);
+    return;
+  }
+
   if (text.startsWith("/ls")) {
     const suffix = text.slice(3).trim();
     const listPath = suffix ? resolve(runtime.getCwd(), suffix) : runtime.getCwd();
