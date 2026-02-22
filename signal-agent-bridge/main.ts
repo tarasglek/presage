@@ -174,28 +174,36 @@ class AgentRuntime {
     await this.session.abort();
   }
 
-  async prompt(text: string, onIntermediate?: (chunk: string) => Promise<void>): Promise<string> {
+  async prompt(text: string, onWorkEvent?: (line: string) => Promise<void>): Promise<string> {
     let unsubscribe: (() => void) | undefined;
-    let intermediateQueue = Promise.resolve();
+    let queue = Promise.resolve();
 
-    if (onIntermediate) {
+    if (onWorkEvent) {
       unsubscribe = this.session.subscribe((event: unknown) => {
         const e = event as {
           type?: string;
-          assistantMessageEvent?: { type?: string; delta?: string };
+          toolCall?: { tool?: { name?: string } };
+          toolResult?: { tool?: { name?: string } };
+          thinking?: { type?: string };
         };
-        if (e.type !== "message_update") return;
-        if (e.assistantMessageEvent?.type !== "text_delta") return;
-        const delta = e.assistantMessageEvent.delta;
-        if (!delta) return;
 
-        intermediateQueue = intermediateQueue.then(() => onIntermediate(delta));
+        let line: string | null = null;
+        if (e.type === "tool_call") {
+          line = `working: calling tool ${e.toolCall?.tool?.name ?? "unknown"}`;
+        } else if (e.type === "tool_result") {
+          line = `working: finished tool ${e.toolResult?.tool?.name ?? "unknown"}`;
+        } else if (e.type === "thinking_start") {
+          line = "working: thinking";
+        }
+
+        if (!line) return;
+        queue = queue.then(() => onWorkEvent(line));
       });
     }
 
     try {
       await this.session.prompt(text);
-      await intermediateQueue;
+      await queue;
     } finally {
       unsubscribe?.();
     }
@@ -251,8 +259,8 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
   }
 
   log.info("Handling prompt", { preview: text.slice(0, 80) });
-  const reply = await runtime.prompt(text, async (chunk) => {
-    await sendSignal(args, chunk, log);
+  const reply = await runtime.prompt(text, async (workLine) => {
+    await sendSignal(args, workLine, log);
   });
   await sendSignal(args, reply, log);
 }
