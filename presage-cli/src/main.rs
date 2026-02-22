@@ -66,11 +66,17 @@ fn render_output(json_mode: bool, stream: &str, message: &str) -> String {
 }
 
 fn emit_stdout(message: String) {
-    ::std::println!("{}", render_output(json_output_enabled(), "stdout", &message));
+    ::std::println!(
+        "{}",
+        render_output(json_output_enabled(), "stdout", &message)
+    );
 }
 
 fn emit_stderr(message: String) {
-    ::std::eprintln!("{}", render_output(json_output_enabled(), "stderr", &message));
+    ::std::eprintln!(
+        "{}",
+        render_output(json_output_enabled(), "stderr", &message)
+    );
 }
 
 fn emit_json(value: serde_json::Value) {
@@ -540,7 +546,13 @@ async fn print_message<S: Store>(
             .await
             .ok()
             .flatten()
-            .and_then(|c| if c.name.is_empty() { None } else { Some(c.name) });
+            .and_then(|c| {
+                if c.name.is_empty() {
+                    None
+                } else {
+                    Some(c.name)
+                }
+            });
         (name, id.service_id_string())
     }
 
@@ -565,22 +577,22 @@ async fn print_message<S: Store>(
         Group { name: String },
     }
 
-    if let Some(msg) = match &content.body {
-        ContentBody::NullMessage(_) => Some(Msg::Received(
-            &thread,
-            "Null message (for example deleted)".to_string(),
+    if let Some((msg, kind)) = match &content.body {
+        ContentBody::NullMessage(_) => Some((
+            Msg::Received(&thread, "Null message (for example deleted)".to_string()),
+            "null_message",
         )),
         ContentBody::DataMessage(data_message) => {
             format_data_message(&thread, data_message, manager)
                 .await
-                .map(|body| Msg::Received(&thread, body))
+                .map(|body| (Msg::Received(&thread, body), "data_message"))
         }
         ContentBody::EditMessage(EditMessage {
             data_message: Some(data_message),
             ..
         }) => format_data_message(&thread, data_message, manager)
             .await
-            .map(|body| Msg::Received(&thread, body)),
+            .map(|body| (Msg::Received(&thread, body), "edit_message")),
         ContentBody::EditMessage(EditMessage { .. }) => None,
         ContentBody::SynchronizeMessage(SyncMessage {
             sent:
@@ -591,7 +603,7 @@ async fn print_message<S: Store>(
             ..
         }) => format_data_message(&thread, data_message, manager)
             .await
-            .map(|body| Msg::Sent(&thread, body)),
+            .map(|body| (Msg::Sent(&thread, body), "sync_sent_message")),
         ContentBody::SynchronizeMessage(SyncMessage {
             sent:
                 Some(Sent {
@@ -605,29 +617,36 @@ async fn print_message<S: Store>(
             ..
         }) => format_data_message(&thread, data_message, manager)
             .await
-            .map(|body| Msg::Sent(&thread, body)),
+            .map(|body| (Msg::Sent(&thread, body), "sync_sent_edit_message")),
         ContentBody::SynchronizeMessage(SyncMessage { .. }) => None,
-        ContentBody::CallMessage(_) => Some(Msg::Received(&thread, "is calling!".into())),
-        ContentBody::TypingMessage(_) => Some(Msg::Received(&thread, "is typing...".into())),
+        ContentBody::CallMessage(_) => Some((Msg::Received(&thread, "is calling!".into()), "call")),
+        ContentBody::TypingMessage(_) => {
+            Some((Msg::Received(&thread, "is typing...".into()), "typing"))
+        }
         ContentBody::ReceiptMessage(ReceiptMessage {
             r#type: receipt_type,
             timestamp,
-        }) => Some(Msg::Received(
-            &thread,
-            format!(
-                "got {:?} receipt for messages sent at {timestamp:?}",
-                receipt_message::Type::try_from(receipt_type.unwrap_or_default()).unwrap()
+        }) => Some((
+            Msg::Received(
+                &thread,
+                format!(
+                    "got {:?} receipt for messages sent at {timestamp:?}",
+                    receipt_message::Type::try_from(receipt_type.unwrap_or_default()).unwrap()
+                ),
             ),
+            "receipt",
         )),
-        ContentBody::StoryMessage(story) => {
-            Some(Msg::Received(&thread, format!("new story: {story:?}")))
-        }
-        ContentBody::PniSignatureMessage(_) => {
-            Some(Msg::Received(&thread, "got PNI signature message".into()))
-        }
-        ContentBody::DecryptionErrorMessage(_) => Some(Msg::Received(
-            &thread,
-            "failed to decrypt a messagee".into(),
+        ContentBody::StoryMessage(story) => Some((
+            Msg::Received(&thread, format!("new story: {story:?}")),
+            "story",
+        )),
+        ContentBody::PniSignatureMessage(_) => Some((
+            Msg::Received(&thread, "got PNI signature message".into()),
+            "pni_signature",
+        )),
+        ContentBody::DecryptionErrorMessage(_) => Some((
+            Msg::Received(&thread, "failed to decrypt a message".into()),
+            "decryption_error",
         )),
     } {
         let ts = content.timestamp();
@@ -694,7 +713,10 @@ async fn print_message<S: Store>(
                 Peer::Group { name } => group_json(name),
             };
             emit_json(json!({
-                "type": "message",
+                "schema": "presage-cli.v1",
+                "type": "event",
+                "event": "message",
+                "kind": kind,
                 "direction": direction,
                 "timestamp": ts,
                 "thread": thread,
