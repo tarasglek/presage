@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { stringify as toYaml } from "@std/yaml";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -51,6 +52,7 @@ type RpcEvent = {
   args?: Record<string, unknown>;
   result?: {
     content?: Array<{ type?: string; text?: string }>;
+    [key: string]: unknown;
   };
   isError?: boolean;
   assistantMessageEvent?: {
@@ -183,8 +185,7 @@ function isLocalCommand(text: string): boolean {
     trimmed === "/pwd" ||
     trimmed === "/ls" ||
     trimmed.startsWith("/ls ") ||
-    trimmed.startsWith("/cd ") ||
-    trimmed.startsWith("/steer ")
+    trimmed.startsWith("/cd ")
   );
 }
 
@@ -195,7 +196,7 @@ export function chooseMessageAction(text: string, isStreaming: boolean): "local_
 
 function summarizeToolResultForUser(event: RpcEvent): string | null {
   // User-facing Signal messages must be human-readable; never dump raw JSON blobs.
-  // If structured formatting is needed in the future, use YAML via std/yaml:
+  // Structured payloads from pi are rendered as YAML.
   // https://docs.deno.com/runtime/reference/std/yaml/
   const tool = event.toolName ?? "unknown";
   const status = event.isError ? "error" : "success";
@@ -210,11 +211,19 @@ function summarizeToolResultForUser(event: RpcEvent): string | null {
     return `tool:${tool} ${status}\n${snippet}`;
   }
 
-  if (tool === "bash" && event.args && typeof event.args.command === "string") {
-    return `tool:bash ${status} command=${event.args.command}`;
+  const dataPayload: Record<string, unknown> = {};
+  if (event.args && Object.keys(event.args).length > 0) dataPayload.args = event.args;
+  if (event.result) {
+    const { content: _content, ...rest } = event.result;
+    if (Object.keys(rest).length > 0) dataPayload.result = rest;
   }
 
-  return `tool:${tool} ${status}`;
+  if (Object.keys(dataPayload).length === 0) {
+    return null;
+  }
+
+  const yaml = toYaml(dataPayload).trim();
+  return `tool:${tool} ${status}\n${yaml}`;
 }
 
 class RpcClient {
@@ -462,17 +471,6 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
     await sendSignal(args, (res.stdout || res.stderr || "(no output)").trim(), log);
     await runtime.resetSession();
     await sendSignal(args, "History reset after /ls.", log);
-    return;
-  }
-
-  if (text.startsWith("/steer ")) {
-    const payload = text.slice(7).trim();
-    if (!payload) {
-      await sendSignal(args, "Usage: /steer <message>", log);
-      return;
-    }
-    await runtime.steer(payload);
-    await sendSignal(args, "Steering message queued.", log);
     return;
   }
 

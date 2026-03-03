@@ -15,7 +15,6 @@ The bridge launches pi as a subprocess in RPC mode:
 - `/cd <path>` — change cwd and reset session
 - `/pwd` — show current cwd
 - `/ls [path]` — run `ls -la` and reset session
-- `/steer <message>` — explicitly queue steering message
 
 Default behavior:
 - If agent is idle: incoming message is sent as normal prompt
