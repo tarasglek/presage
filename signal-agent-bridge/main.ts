@@ -132,7 +132,7 @@ async function run(command: string, args: string[], cwd?: string): Promise<{ cod
 
 async function sendSignal(args: Args, message: string, log?: Logger): Promise<void> {
   const payload = message.length > 3500 ? `${message.slice(0, 3500)}\n...[truncated]` : message;
-  const result = await run(args.presage, ["send", "--uuid", args.uuid, "--message", payload]);
+  const result = await run(args.presage, ["send", "--uuid", args.uuid, `--message=${payload}`]);
   if (result.code !== 0) {
     log?.warn("Failed sending signal message", { stderr: result.stderr, stdout: result.stdout });
   }
