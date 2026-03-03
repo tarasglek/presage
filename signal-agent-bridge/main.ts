@@ -1,5 +1,4 @@
 import { resolve } from "node:path";
-import { stringify as toYaml } from "@std/yaml";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -50,6 +49,9 @@ type RpcEvent = {
   type: string;
   toolName?: string;
   args?: Record<string, unknown>;
+  result?: {
+    content?: Array<{ type?: string; text?: string }>;
+  };
   isError?: boolean;
   assistantMessageEvent?: {
     type?: string;
@@ -191,10 +193,28 @@ export function chooseMessageAction(text: string, isStreaming: boolean): "local_
   return isStreaming ? "steer" : "prompt";
 }
 
-function formatToolArgsForUser(args: Record<string, unknown> | undefined): string {
-  if (!args || Object.keys(args).length === 0) return "(no args)";
-  // Never send JSON blobs to end users in Signal; prefer readable YAML when structured output is needed.
-  return toYaml(args).trim();
+function summarizeToolResultForUser(event: RpcEvent): string | null {
+  // User-facing Signal messages must be human-readable; never dump raw JSON blobs.
+  // If structured formatting is needed in the future, use YAML via std/yaml:
+  // https://docs.deno.com/runtime/reference/std/yaml/
+  const tool = event.toolName ?? "unknown";
+  const status = event.isError ? "error" : "success";
+  const textBlocks = (event.result?.content ?? [])
+    .filter((c) => c?.type === "text" && typeof c.text === "string")
+    .map((c) => c.text!.trim())
+    .filter((t) => t.length > 0);
+
+  const joined = textBlocks.join("\n").trim();
+  if (joined) {
+    const snippet = joined.length > 1200 ? `${joined.slice(0, 1200)}\n...[truncated]` : joined;
+    return `tool:${tool} ${status}\n${snippet}`;
+  }
+
+  if (tool === "bash" && event.args && typeof event.args.command === "string") {
+    return `tool:bash ${status} command=${event.args.command}`;
+  }
+
+  return `tool:${tool} ${status}`;
 }
 
 class RpcClient {
@@ -346,21 +366,8 @@ class AgentRuntime {
     if (!this.onWorkLine) return;
 
     let line: string | null = null;
-    if (event.type === "tool_execution_start") {
-      if (event.toolName === "bash" && typeof event.args?.command === "string") {
-        line = `tool:bash start command=${event.args.command}`;
-      } else {
-        const args = formatToolArgsForUser(event.args);
-        line = `tool:${event.toolName ?? "unknown"} start args:\n${args}`;
-      }
-    } else if (event.type === "tool_execution_update") {
-      line = `tool:${event.toolName ?? "unknown"} update`;
-    } else if (event.type === "tool_execution_end") {
-      line = `tool:${event.toolName ?? "unknown"} end status=${event.isError ? "error" : "ok"}`;
-    } else if (event.type === "message_update") {
-      const msgEvent = event.assistantMessageEvent;
-      if (msgEvent?.type === "thinking_start") line = "thinking:start";
-      else if (msgEvent?.type === "toolcall_start") line = `thinking:toolcall ${msgEvent.toolCall?.name ?? "unknown"}`;
+    if (event.type === "tool_execution_end") {
+      line = summarizeToolResultForUser(event);
     }
 
     if (!line) return;
