@@ -1,12 +1,11 @@
 {
   "nodeModulesDir": "auto",
   "tasks": {
-    "dev": "deno run --watch -A main.ts",
-    "start": "deno run -A main.ts",
-    "check": "deno check main.ts"
+    "start": "deno run -A main.ts --uuid 0646f766-ba7e-4241-a566-7a97fe67571e --presage ../target/release/presage-cli",
   },
   "imports": {
     "@mariozechner/pi-coding-agent": "npm:@mariozechner/pi-coding-agent@^0.54.1",
-    "@std/assert": "jsr:@std/assert@1"
+    "@std/assert": "jsr:@std/assert@1",
+    "@std/yaml": "jsr:@std/yaml@^1.0.9"
   }
 }

@@ -1,12 +1,5 @@
 import { resolve } from "node:path";
-
-type AgentSessionLike = {
-  newSession: () => Promise<boolean>;
-  abort: () => Promise<void>;
-  prompt: (text: string) => Promise<void>;
-  subscribe: (listener: (event: unknown) => void) => () => void;
-  getLastAssistantText: () => string | null;
-};
+import { stringify as toYaml } from "@std/yaml";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -34,6 +27,34 @@ type PresageEvent = {
   timestamp?: number;
   text?: string;
   thread?: { kind?: string; uuid?: string; name?: string | null };
+};
+
+type RpcCommand =
+  | { id?: string; type: "prompt"; message: string }
+  | { id?: string; type: "steer"; message: string }
+  | { id?: string; type: "abort" }
+  | { id?: string; type: "new_session" }
+  | { id?: string; type: "set_steering_mode"; mode: "all" | "one-at-a-time" }
+  | { id?: string; type: "get_last_assistant_text" };
+
+type RpcResponse = {
+  id?: string;
+  type: "response";
+  command: string;
+  success: boolean;
+  error?: string;
+  data?: Record<string, unknown>;
+};
+
+type RpcEvent = {
+  type: string;
+  toolName?: string;
+  args?: Record<string, unknown>;
+  isError?: boolean;
+  assistantMessageEvent?: {
+    type?: string;
+    toolCall?: { name?: string };
+  };
 };
 
 class Logger {
@@ -152,87 +173,232 @@ export function incomingFromTarget(line: string, targetUuid: string): { timestam
   return { timestamp: parsed.timestamp, text };
 }
 
-class AgentRuntime {
-  private session!: AgentSessionLike;
-  private cwd: string;
+function isLocalCommand(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed === "/abort" ||
+    trimmed === "/new" ||
+    trimmed === "/pwd" ||
+    trimmed === "/ls" ||
+    trimmed.startsWith("/ls ") ||
+    trimmed.startsWith("/cd ") ||
+    trimmed.startsWith("/steer ")
+  );
+}
 
-  constructor(cwd: string) {
+export function chooseMessageAction(text: string, isStreaming: boolean): "local_command" | "prompt" | "steer" {
+  if (isLocalCommand(text)) return "local_command";
+  return isStreaming ? "steer" : "prompt";
+}
+
+function formatToolArgsForUser(args: Record<string, unknown> | undefined): string {
+  if (!args || Object.keys(args).length === 0) return "(no args)";
+  // Never send JSON blobs to end users in Signal; prefer readable YAML when structured output is needed.
+  return toYaml(args).trim();
+}
+
+class RpcClient {
+  private child?: Deno.ChildProcess;
+  private stdinWriter?: WritableStreamDefaultWriter<Uint8Array>;
+  private pending = new Map<string, { resolve: (r: RpcResponse) => void; reject: (e: Error) => void }>();
+  private seq = 0;
+
+  constructor(private cwd: string, private log: Logger, private onEvent: (event: RpcEvent) => void) {}
+
+  async start(): Promise<void> {
+    const child = new Deno.Command("deno", {
+      args: [
+        "run",
+        "-A",
+        "npm:@mariozechner/pi-coding-agent",
+        "--mode",
+        "rpc",
+        "--session-dir",
+        "./pi-sessions/",
+        "--continue",
+      ],
+      cwd: this.cwd,
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+
+    this.child = child;
+    this.stdinWriter = child.stdin.getWriter();
+    this.readLines(child.stdout, (line) => this.handleStdoutLine(line));
+    this.readLines(child.stderr, (line) => this.log.debug("pi rpc stderr", { line }));
+
+    (async () => {
+      const status = await child.status;
+      const err = new Error(`pi rpc process exited with code ${status.code}`);
+      for (const { reject } of this.pending.values()) reject(err);
+      this.pending.clear();
+      this.child = undefined;
+      this.stdinWriter = undefined;
+    })();
+  }
+
+  async restart(cwd: string): Promise<void> {
+    await this.stop();
+    this.cwd = cwd;
+    await this.start();
+  }
+
+  async stop(): Promise<void> {
+    try {
+      this.child?.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    if (this.stdinWriter) {
+      try {
+        await this.stdinWriter.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void): Promise<void> {
+    let buffer = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of stream) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let idx = buffer.indexOf("\n");
+      while (idx !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (line) onLine(line);
+        idx = buffer.indexOf("\n");
+      }
+    }
+    const tail = buffer.trim();
+    if (tail) onLine(tail);
+  }
+
+  private handleStdoutLine(line: string): void {
+    this.log.debug("pi rpc raw", { line });
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      this.log.warn("Failed to parse pi rpc line", { line });
+      return;
+    }
+
+    const obj = parsed as { type?: string; id?: string };
+    if (obj.type === "response" && obj.id && this.pending.has(obj.id)) {
+      const item = this.pending.get(obj.id)!;
+      this.pending.delete(obj.id);
+      item.resolve(parsed as RpcResponse);
+      return;
+    }
+
+    this.onEvent(parsed as RpcEvent);
+  }
+
+  async send(command: RpcCommand): Promise<RpcResponse> {
+    if (!this.stdinWriter) throw new Error("RPC stdin not available");
+    const id = `req-${++this.seq}`;
+    const withId = { ...command, id };
+    const payload = `${JSON.stringify(withId)}\n`;
+
+    const responsePromise = new Promise<RpcResponse>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+    });
+
+    await this.stdinWriter.write(new TextEncoder().encode(payload));
+    const response = await responsePromise;
+    if (!response.success) {
+      throw new Error(response.error || `${response.command} failed`);
+    }
+    return response;
+  }
+}
+
+class AgentRuntime {
+  private rpc!: RpcClient;
+  private cwd: string;
+  private isStreaming = false;
+  private onWorkLine?: (line: string) => Promise<void>;
+  private queue = Promise.resolve();
+  private awaitAgentEnd?: { resolve: () => void; reject: (e: Error) => void };
+
+  constructor(cwd: string, private log: Logger) {
     this.cwd = cwd;
   }
 
   async init() {
-    const { createAgentSession } = await import("@mariozechner/pi-coding-agent");
-    const created = await createAgentSession({ cwd: this.cwd });
-    this.session = created.session as AgentSessionLike;
+    this.rpc = new RpcClient(this.cwd, this.log, (event) => this.handleRpcEvent(event));
+    await this.rpc.start();
+    await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
+  }
+
+  private handleRpcEvent(event: RpcEvent): void {
+    if (event.type === "agent_start") this.isStreaming = true;
+    if (event.type === "agent_end") {
+      this.isStreaming = false;
+      this.awaitAgentEnd?.resolve();
+      this.awaitAgentEnd = undefined;
+      return;
+    }
+
+    if (!this.onWorkLine) return;
+
+    let line: string | null = null;
+    if (event.type === "tool_execution_start") {
+      if (event.toolName === "bash" && typeof event.args?.command === "string") {
+        line = `tool:bash start command=${event.args.command}`;
+      } else {
+        const args = formatToolArgsForUser(event.args);
+        line = `tool:${event.toolName ?? "unknown"} start args:\n${args}`;
+      }
+    } else if (event.type === "tool_execution_update") {
+      line = `tool:${event.toolName ?? "unknown"} update`;
+    } else if (event.type === "tool_execution_end") {
+      line = `tool:${event.toolName ?? "unknown"} end status=${event.isError ? "error" : "ok"}`;
+    } else if (event.type === "message_update") {
+      const msgEvent = event.assistantMessageEvent;
+      if (msgEvent?.type === "thinking_start") line = "thinking:start";
+      else if (msgEvent?.type === "toolcall_start") line = `thinking:toolcall ${msgEvent.toolCall?.name ?? "unknown"}`;
+    }
+
+    if (!line) return;
+    this.queue = this.queue.then(() => this.onWorkLine!(line));
   }
 
   async resetSession() {
-    await this.session.newSession();
+    await this.rpc.send({ type: "new_session" });
   }
 
   async abort() {
-    await this.session.abort();
+    await this.rpc.send({ type: "abort" });
+  }
+
+  async steer(text: string) {
+    await this.rpc.send({ type: "steer", message: text });
   }
 
   async prompt(text: string, onWorkEvent?: (line: string) => Promise<void>): Promise<string> {
-    let unsubscribe: (() => void) | undefined;
-    let queue = Promise.resolve();
+    this.onWorkLine = onWorkEvent;
+    this.queue = Promise.resolve();
 
-    if (onWorkEvent) {
-      unsubscribe = this.session.subscribe((event: unknown) => {
-        const e = event as {
-          type?: string;
-          toolCallId?: string;
-          toolName?: string;
-          args?: Record<string, unknown>;
-          result?: unknown;
-          isError?: boolean;
-          assistantMessageEvent?: {
-            type?: string;
-            toolCall?: { name?: string };
-          };
-        };
-
-        let line: string | null = null;
-
-        if (e.type === "tool_execution_start") {
-          if (e.toolName === "bash" && typeof e.args?.command === "string") {
-            line = `tool:bash start command=${e.args.command}`;
-          } else {
-            const args = e.args ? JSON.stringify(e.args) : "{}";
-            line = `tool:${e.toolName ?? "unknown"} start args=${args}`;
-          }
-        } else if (e.type === "tool_execution_update") {
-          line = `tool:${e.toolName ?? "unknown"} update`;
-        } else if (e.type === "tool_execution_end") {
-          const status = e.isError ? "error" : "ok";
-          if (e.toolName === "bash") {
-            line = `tool:bash end status=${status}`;
-          } else {
-            line = `tool:${e.toolName ?? "unknown"} end status=${status}`;
-          }
-        } else if (e.type === "message_update") {
-          const msgEvent = e.assistantMessageEvent;
-          if (msgEvent?.type === "thinking_start") line = "thinking:start";
-          else if (msgEvent?.type === "toolcall_start") {
-            line = `thinking:toolcall ${msgEvent.toolCall?.name ?? "unknown"}`;
-          }
-        }
-
-        if (!line) return;
-        queue = queue.then(() => onWorkEvent(line));
-      });
-    }
+    const endPromise = new Promise<void>((resolve, reject) => {
+      this.awaitAgentEnd = { resolve, reject };
+    });
 
     try {
-      await this.session.prompt(text);
-      await queue;
+      await this.rpc.send({ type: "prompt", message: text });
+      await endPromise;
+      await this.queue;
     } finally {
-      unsubscribe?.();
+      this.onWorkLine = undefined;
+      this.awaitAgentEnd = undefined;
     }
 
-    const last = this.session.getLastAssistantText();
-    return last ?? "(no assistant text)";
+    const last = await this.rpc.send({ type: "get_last_assistant_text" });
+    const textOut = typeof last.data?.text === "string" ? last.data.text : null;
+    return textOut ?? "(no assistant text)";
   }
 
   async setCwd(path: string) {
@@ -240,11 +406,16 @@ class AgentRuntime {
     const stat = await Deno.stat(next);
     if (!stat.isDirectory) throw new Error("not a directory");
     this.cwd = next;
-    await this.init();
+    await this.rpc.restart(this.cwd);
+    await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
   }
 
   getCwd() {
     return this.cwd;
+  }
+
+  getStreaming() {
+    return this.isStreaming;
   }
 }
 
@@ -287,6 +458,24 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
     return;
   }
 
+  if (text.startsWith("/steer ")) {
+    const payload = text.slice(7).trim();
+    if (!payload) {
+      await sendSignal(args, "Usage: /steer <message>", log);
+      return;
+    }
+    await runtime.steer(payload);
+    await sendSignal(args, "Steering message queued.", log);
+    return;
+  }
+
+  const action = chooseMessageAction(text, runtime.getStreaming());
+  if (action === "steer") {
+    log.info("Handling steer (busy)", { preview: text.slice(0, 80) });
+    await runtime.steer(text);
+    return;
+  }
+
   log.info("Handling prompt", { preview: text.slice(0, 80) });
   const reply = await runtime.prompt(text, async (workLine) => {
     await sendSignal(args, workLine, log);
@@ -305,7 +494,7 @@ async function main() {
   const log = new Logger(args.logLevel);
   log.info("Starting signal bridge", { uuid: args.uuid, presage: args.presage, cwd: args.cwd, pollMs: args.pollMs });
 
-  const runtime = new AgentRuntime(args.cwd);
+  const runtime = new AgentRuntime(args.cwd, log);
   await runtime.init();
 
   const seen = new Set<number>();
@@ -315,6 +504,7 @@ async function main() {
       const lines = await syncLines(args.presage);
       let accepted = 0;
       for (const line of lines) {
+        log.debug("presage raw", { line });
         const msg = incomingFromTarget(line, args.uuid);
         if (!msg) continue;
         if (seen.has(msg.timestamp)) {

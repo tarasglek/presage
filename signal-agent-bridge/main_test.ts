@@ -1,5 +1,5 @@
 import { assertEquals } from "@std/assert";
-import { classifyIncomingText, incomingFromTarget } from "./main.ts";
+import { chooseMessageAction, classifyIncomingText, incomingFromTarget } from "./main.ts";
 
 Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
   assertEquals(classifyIncomingText("is typing..."), "ignore");
@@ -7,6 +7,14 @@ Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
   assertEquals(classifyIncomingText("done with synchronization"), "ignore");
   assertEquals(classifyIncomingText("  "), "ignore");
   assertEquals(classifyIncomingText("hello"), "message");
+});
+
+Deno.test("chooseMessageAction routes busy normal messages to steer", () => {
+  assertEquals(chooseMessageAction("hello", false), "prompt");
+  assertEquals(chooseMessageAction("hello", true), "steer");
+  assertEquals(chooseMessageAction("/new", true), "local_command");
+  assertEquals(chooseMessageAction("/pwd", false), "local_command");
+  assertEquals(chooseMessageAction("/newton", true), "steer");
 });
 
 Deno.test("incomingFromTarget accepts only valid message event from target uuid", () => {
