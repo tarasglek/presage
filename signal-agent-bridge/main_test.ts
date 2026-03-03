@@ -1,5 +1,10 @@
 import { assertEquals } from "@std/assert";
-import { chooseMessageAction, classifyIncomingText, incomingFromTarget } from "./main.ts";
+import {
+  bridgeErrorSignalMessage,
+  chooseMessageAction,
+  classifyIncomingText,
+  incomingFromTarget,
+} from "./main.ts";
 
 Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
   assertEquals(classifyIncomingText("is typing..."), "ignore");
@@ -15,6 +20,11 @@ Deno.test("chooseMessageAction routes busy normal messages to steer", () => {
   assertEquals(chooseMessageAction("/new", true), "local_command");
   assertEquals(chooseMessageAction("/pwd", false), "local_command");
   assertEquals(chooseMessageAction("/newton", true), "steer");
+});
+
+Deno.test("bridgeErrorSignalMessage does not forward sync errors to Signal", () => {
+  const msg = bridgeErrorSignalMessage(new Error("failed to initialize messages stream"));
+  assertEquals(msg, null);
 });
 
 Deno.test("incomingFromTarget accepts only valid message event from target uuid", () => {

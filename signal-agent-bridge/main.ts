@@ -489,6 +489,10 @@ async function syncLines(presage: string): Promise<string[]> {
   return result.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
 }
 
+export function bridgeErrorSignalMessage(_error: unknown): string | null {
+  return null;
+}
+
 async function main() {
   const args = parseArgs(Deno.args);
   const log = new Logger(args.logLevel);
@@ -520,7 +524,10 @@ async function main() {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log.error("Bridge loop error", { message });
-      await sendSignal(args, `Bridge error: ${message}`, log);
+      const signalMessage = bridgeErrorSignalMessage(error);
+      if (signalMessage) {
+        await sendSignal(args, signalMessage, log);
+      }
     }
     await new Promise((r) => setTimeout(r, args.pollMs));
   }

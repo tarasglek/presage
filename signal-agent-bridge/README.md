@@ -31,6 +31,5 @@ Raw JSON is logged to console only (not sent to Signal).
 
 ## Error handling
 
-Bridge loop/runtime errors are sent back to Signal as:
-
-`Bridge error: <message>`
+Bridge loop/runtime errors are logged to the bridge console.
+They are not forwarded back to Signal.
