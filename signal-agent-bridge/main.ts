@@ -306,7 +306,7 @@ class RpcClient {
   }
 
   private handleStdoutLine(line: string): void {
-    this.log.debug("pi rpc raw", { line });
+    this.log.debug(`pi rpc raw ${line}`);
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
