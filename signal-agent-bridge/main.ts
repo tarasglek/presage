@@ -488,14 +488,43 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
   await sendSignal(args, reply, log);
 }
 
-async function syncLines(presage: string): Promise<string[]> {
-  const result = await run(presage, ["--json", "sync", "-q"]);
-  if (result.code !== 0) throw new Error(result.stderr || result.stdout || "presage sync failed");
-  return result.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => Promise<void> | void): Promise<void> {
+  let buffer = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of stream) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let idx = buffer.indexOf("\n");
+    while (idx !== -1) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (line) await onLine(line);
+      idx = buffer.indexOf("\n");
+    }
+  }
+  const tail = buffer.trim();
+  if (tail) await onLine(tail);
 }
 
 export function bridgeErrorSignalMessage(_error: unknown): string | null {
   return null;
+}
+
+async function streamPresageSync(
+  presagePath: string,
+  onLine: (line: string) => Promise<void>,
+  log: Logger,
+): Promise<number> {
+  const child = new Deno.Command(presagePath, {
+    args: ["--json", "sync"],
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+
+  const stdoutTask = readLines(child.stdout, onLine);
+  const stderrTask = readLines(child.stderr, (line) => log.debug("presage stderr", { line }));
+  const status = await child.status;
+  await Promise.all([stdoutTask, stderrTask]);
+  return status.code;
 }
 
 async function main() {
@@ -509,23 +538,24 @@ async function main() {
   const seen = new Set<number>();
   while (true) {
     try {
-      log.debug("Sync cycle start");
-      const lines = await syncLines(args.presage);
-      let accepted = 0;
-      for (const line of lines) {
-        log.debug("presage raw", { line });
-        const msg = incomingFromTarget(line, args.uuid);
-        if (!msg) continue;
-        if (seen.has(msg.timestamp)) {
-          log.debug("Skipping duplicate message", { timestamp: msg.timestamp });
-          continue;
-        }
-        seen.add(msg.timestamp);
-        accepted++;
-        log.info("Accepted incoming message", { timestamp: msg.timestamp, textPreview: msg.text.slice(0, 80) });
-        await handleCommand(msg.text, runtime, args, log);
-      }
-      log.debug("Sync cycle end", { lines: lines.length, accepted });
+      log.info("Starting presage sync stream");
+      const code = await streamPresageSync(
+        args.presage,
+        async (line) => {
+          log.debug("presage raw", { line });
+          const msg = incomingFromTarget(line, args.uuid);
+          if (!msg) return;
+          if (seen.has(msg.timestamp)) {
+            log.debug("Skipping duplicate message", { timestamp: msg.timestamp });
+            return;
+          }
+          seen.add(msg.timestamp);
+          log.info("Accepted incoming message", { timestamp: msg.timestamp, textPreview: msg.text.slice(0, 80) });
+          await handleCommand(msg.text, runtime, args, log);
+        },
+        log,
+      );
+      log.warn("Presage sync stream exited", { code });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log.error("Bridge loop error", { message });
