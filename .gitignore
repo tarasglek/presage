@@ -16,4 +16,6 @@
 node_modules/
 signal-agent-bridge/pi-sessions/
 slop.db
-slop.db slop.db-shm slop.db-wal
+slop.db-shm
+slop.db-wal
+.agents/
