@@ -490,6 +490,8 @@ class RpcClient {
         "rpc",
         "--session-dir",
         "./pi-sessions/",
+        "--skill",
+        "./skills/transcription",
         "--continue",
       ],
       cwd: this.cwd,

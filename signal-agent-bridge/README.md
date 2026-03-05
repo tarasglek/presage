@@ -2,6 +2,8 @@
 
 Signal ↔ pi coding agent bridge using pi RPC mode.
 
+Includes a local skill at `skills/transcription` for quick TL;DR voice-note transcription via `ffmpeg` + `whisper`.
+
 ## Runtime
 
 The bridge launches pi as a subprocess in RPC mode:
