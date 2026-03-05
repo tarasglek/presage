@@ -18,6 +18,22 @@ type Args = {
   logLevel: LogLevel;
 };
 
+type InteractiveIncomingKind =
+  | "text"
+  | "attachment_only"
+  | "edit"
+  | "typing"
+  | "receipt"
+  | "other";
+
+type InteractiveIncomingMessage = {
+  from: string;
+  kind: InteractiveIncomingKind;
+  text?: string | null;
+  attachment_count?: number;
+  has_audio_attachment?: boolean;
+};
+
 type InteractiveResponse = {
   ok?: boolean;
   command?: string;
@@ -25,6 +41,7 @@ type InteractiveResponse = {
   inbound_valid?: boolean;
   send_paused?: boolean;
   details?: string | null;
+  message?: InteractiveIncomingMessage | null;
 };
 
 type RpcCommand =
@@ -296,6 +313,28 @@ function detailsFromTarget(
   if (idx === -1) return false;
   const source = details.slice(idx + fromMarker.length).split(" ")[0];
   return source === targetUuid || source === `ACI:${targetUuid}`;
+}
+
+function interactiveFromTarget(
+  message: InteractiveIncomingMessage | null | undefined,
+  targetUuid: string,
+): boolean {
+  if (!message?.from) return false;
+  return message.from === targetUuid || message.from === `ACI:${targetUuid}`;
+}
+
+export function messageTextForAgent(
+  message: InteractiveIncomingMessage,
+): string | null {
+  if (message.kind === "text") return message.text?.trim() || null;
+  if (message.kind === "attachment_only") {
+    if (message.has_audio_attachment) {
+      return "[voice note received]";
+    }
+    const count = message.attachment_count ?? 0;
+    return `[attachment message received${count > 0 ? `: ${count} attachment(s)` : ""}]`;
+  }
+  return null;
 }
 
 async function sendSignal(
@@ -760,18 +799,28 @@ async function main() {
         continue;
       }
 
-      if (!detailsFromTarget(response.details, args.uuid)) {
-        log.debug("Ignoring non-target message", { details: response.details });
+      const incoming = response.message ?? null;
+      const isTarget = incoming
+        ? interactiveFromTarget(incoming, args.uuid)
+        : detailsFromTarget(response.details, args.uuid);
+
+      if (!isTarget) {
+        log.debug("Ignoring non-target message", {
+          details: response.details,
+          incoming,
+        });
         continue;
       }
 
-      const text = extractIncomingText(response.details);
-      if (!text || classifyIncomingText(text) !== "message") {
+      const text = incoming ? messageTextForAgent(incoming) : null;
+      const fallbackText = !incoming ? extractIncomingText(response.details) : null;
+      const finalText = text ?? fallbackText;
+      if (!finalText || classifyIncomingText(finalText) !== "message") {
         continue;
       }
 
-      log.info("Accepted incoming message", { textPreview: text.slice(0, 80) });
-      await handleCommand(text, runtime, signal, args, log);
+      log.info("Accepted incoming message", { textPreview: finalText.slice(0, 80) });
+      await handleCommand(finalText, runtime, signal, args, log);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log.error("Bridge loop error", { message });

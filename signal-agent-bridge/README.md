@@ -30,6 +30,16 @@ At debug level, bridge logs:
 
 Raw JSON is logged to console only (not sent to Signal).
 
+## Inbound message handling
+
+Bridge now prefers structured `message` payloads from `presage-cli interactive`.
+Legacy `details` string parsing remains as a compatibility fallback.
+
+For attachment-only incoming messages:
+
+- audio attachments are mapped to `[voice note received]`
+- other attachments are mapped to `[attachment message received: N attachment(s)]`
+
 ## Error handling
 
 Bridge loop/runtime errors are logged to the bridge console. They are not

@@ -325,6 +325,27 @@ struct InteractiveResponse<'a> {
     inbound_valid: bool,
     send_paused: bool,
     details: Option<String>,
+    message: Option<InteractiveIncomingMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum InteractiveIncomingKind {
+    Text,
+    AttachmentOnly,
+    Edit,
+    Typing,
+    Receipt,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct InteractiveIncomingMessage {
+    from: String,
+    kind: InteractiveIncomingKind,
+    text: Option<String>,
+    attachment_count: usize,
+    has_audio_attachment: bool,
 }
 
 fn parse_interactive_service_id(input: &str) -> anyhow::Result<ServiceId> {
@@ -332,40 +353,78 @@ fn parse_interactive_service_id(input: &str) -> anyhow::Result<ServiceId> {
         .ok_or_else(|| anyhow!("invalid recipient_service_id"))
 }
 
-fn parse_message_summary(content: &Content) -> String {
-    let sender = content.metadata.sender.service_id_string();
+fn parse_interactive_incoming_message(content: &Content) -> InteractiveIncomingMessage {
+    let from = content.metadata.sender.service_id_string();
     match &content.body {
-        ContentBody::DataMessage(DataMessage { body, .. }) => body
-            .as_ref()
-            .map(|b| format!("from={sender} text={b}"))
-            .unwrap_or_else(|| format!("from={sender} data_message")),
-        ContentBody::EditMessage(_) => format!("from={sender} edit_message"),
-        ContentBody::TypingMessage(_) => format!("from={sender} typing_message"),
-        ContentBody::ReceiptMessage(_) => format!("from={sender} receipt_message"),
-        _ => format!("from={sender} other_message"),
+        ContentBody::DataMessage(DataMessage {
+            body,
+            attachments,
+            ..
+        }) => {
+            let attachment_count = attachments.len();
+            let has_audio_attachment = attachments.iter().any(|attachment| {
+                attachment
+                    .content_type
+                    .as_deref()
+                    .map(|content_type| content_type.starts_with("audio/"))
+                    .unwrap_or(false)
+            });
+            let text = body.as_ref().map(|s| s.to_string());
+            let kind = if text.is_some() {
+                InteractiveIncomingKind::Text
+            } else if attachment_count > 0 {
+                InteractiveIncomingKind::AttachmentOnly
+            } else {
+                InteractiveIncomingKind::Other
+            };
+
+            InteractiveIncomingMessage {
+                from,
+                kind,
+                text,
+                attachment_count,
+                has_audio_attachment,
+            }
+        }
+        ContentBody::EditMessage(_) => InteractiveIncomingMessage {
+            from,
+            kind: InteractiveIncomingKind::Edit,
+            text: None,
+            attachment_count: 0,
+            has_audio_attachment: false,
+        },
+        ContentBody::TypingMessage(_) => InteractiveIncomingMessage {
+            from,
+            kind: InteractiveIncomingKind::Typing,
+            text: None,
+            attachment_count: 0,
+            has_audio_attachment: false,
+        },
+        ContentBody::ReceiptMessage(_) => InteractiveIncomingMessage {
+            from,
+            kind: InteractiveIncomingKind::Receipt,
+            text: None,
+            attachment_count: 0,
+            has_audio_attachment: false,
+        },
+        _ => InteractiveIncomingMessage {
+            from,
+            kind: InteractiveIncomingKind::Other,
+            text: None,
+            attachment_count: 0,
+            has_audio_attachment: false,
+        },
     }
 }
 
-async fn wait_for_one_message<S: Store>(
-    manager: &mut Manager<S, Registered>,
-) -> anyhow::Result<Content> {
+async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
+    let mut manager = Manager::load_registered(store).await?;
     let messages = manager
         .receive_messages()
         .await
         .context("failed to initialize messages stream")?;
     pin_mut!(messages);
 
-    while let Some(item) = messages.next().await {
-        if let Received::Content(content) = item {
-            return Ok(*content);
-        }
-    }
-
-    bail!("message stream ended unexpectedly")
-}
-
-async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
-    let mut manager = Manager::load_registered(store).await?;
     let stdin = io::stdin();
     let mut lines = BufReader::new(stdin).lines();
 
@@ -388,6 +447,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                     inbound_valid,
                     send_paused,
                     details: Some(format!("invalid JSON command: {error}")),
+                    message: None,
                 }));
                 continue;
             }
@@ -406,6 +466,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                         inbound_valid,
                         send_paused,
                         details: Some("send is paused; run wait_for_one_message first".to_string()),
+                        message: None,
                     }));
                     continue;
                 }
@@ -420,6 +481,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                             inbound_valid,
                             send_paused,
                             details: Some(error.to_string()),
+                            message: None,
                         }));
                         continue;
                     }
@@ -449,6 +511,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                             inbound_valid,
                             send_paused,
                             details: None,
+                            message: None,
                         }));
                     }
                     Err(error) => {
@@ -463,36 +526,48 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                             details: Some(format!(
                                 "send failed; wait_for_one_message required: {error}"
                             )),
+                            message: None,
                         }));
                     }
                 }
             }
-            InteractiveCommand::WaitForOneMessage => match wait_for_one_message(&mut manager).await
-            {
-                Ok(content) => {
-                    inbound_valid = true;
-                    send_paused = false;
-                    emit_json(json!(InteractiveResponse {
-                        ok: true,
-                        command: "wait_for_one_message",
-                        outbound_valid,
-                        inbound_valid,
-                        send_paused,
-                        details: Some(parse_message_summary(&content)),
-                    }));
+            InteractiveCommand::WaitForOneMessage => {
+                let mut content: Option<Content> = None;
+                while let Some(item) = messages.next().await {
+                    if let Received::Content(next) = item {
+                        content = Some(*next);
+                        break;
+                    }
                 }
-                Err(error) => {
-                    inbound_valid = false;
-                    emit_json(json!(InteractiveResponse {
-                        ok: false,
-                        command: "wait_for_one_message",
-                        outbound_valid,
-                        inbound_valid,
-                        send_paused,
-                        details: Some(error.to_string()),
-                    }));
+
+                match content {
+                    Some(content) => {
+                        inbound_valid = true;
+                        send_paused = false;
+                        emit_json(json!(InteractiveResponse {
+                            ok: true,
+                            command: "wait_for_one_message",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: None,
+                            message: Some(parse_interactive_incoming_message(&content)),
+                        }));
+                    }
+                    None => {
+                        inbound_valid = false;
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "wait_for_one_message",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some("message stream ended unexpectedly".to_string()),
+                            message: None,
+                        }));
+                    }
                 }
-            },
+            }
         }
     }
 

@@ -3,6 +3,7 @@ import {
   bridgeErrorSignalMessage,
   chooseMessageAction,
   classifyIncomingText,
+  messageTextForAgent,
 } from "./main.ts";
 
 Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
@@ -22,6 +23,39 @@ Deno.test("chooseMessageAction routes busy normal messages to steer", () => {
   assertEquals(chooseMessageAction("/new", true), "local_command");
   assertEquals(chooseMessageAction("/pwd", false), "local_command");
   assertEquals(chooseMessageAction("/newton", true), "steer");
+});
+
+Deno.test("messageTextForAgent handles text and attachment-only audio", () => {
+  assertEquals(
+    messageTextForAgent({
+      from: "ACI:abc",
+      kind: "text",
+      text: "hello",
+      attachment_count: 0,
+      has_audio_attachment: false,
+    }),
+    "hello",
+  );
+
+  assertEquals(
+    messageTextForAgent({
+      from: "ACI:abc",
+      kind: "attachment_only",
+      attachment_count: 1,
+      has_audio_attachment: true,
+    }),
+    "[voice note received]",
+  );
+
+  assertEquals(
+    messageTextForAgent({
+      from: "ACI:abc",
+      kind: "attachment_only",
+      attachment_count: 2,
+      has_audio_attachment: false,
+    }),
+    "[attachment message received: 2 attachment(s)]",
+  );
 });
 
 Deno.test("bridgeErrorSignalMessage does not forward sync errors to Signal", () => {
