@@ -46,8 +46,13 @@ type RpcResponse = {
 
 type RpcEvent = {
   type: string;
+  toolCallId?: string;
   toolName?: string;
   args?: Record<string, unknown>;
+  partialResult?: {
+    content?: Array<{ type?: string; text?: string }>;
+    [key: string]: unknown;
+  };
   result?: {
     content?: Array<{ type?: string; text?: string }>;
     [key: string]: unknown;
@@ -351,18 +356,33 @@ export function chooseMessageAction(
   return isStreaming ? "steer" : "prompt";
 }
 
-function summarizeToolResultForUser(event: RpcEvent): string | null {
+type ToolTrace = {
+  toolName?: string;
+  args?: Record<string, unknown>;
+  partialText?: string;
+};
+
+function extractTextBlocks(
+  blocks: Array<{ type?: string; text?: string }> | undefined,
+): string {
+  return (blocks ?? [])
+    .filter((c) => c?.type === "text" && typeof c.text === "string")
+    .map((c) => c.text!.trim())
+    .filter((t) => t.length > 0)
+    .join("\n")
+    .trim();
+}
+
+function summarizeToolResultForUser(event: RpcEvent, trace?: ToolTrace): string | null {
   // User-facing Signal messages must be human-readable; never dump raw JSON blobs.
   // Structured payloads from pi are rendered as YAML.
   // https://docs.deno.com/runtime/reference/std/yaml/
-  const tool = event.toolName ?? "unknown";
+  const tool = event.toolName ?? trace?.toolName ?? "unknown";
   const status = event.isError ? "error" : "success";
-  const textBlocks = (event.result?.content ?? [])
-    .filter((c) => c?.type === "text" && typeof c.text === "string")
-    .map((c) => c.text!.trim())
-    .filter((t) => t.length > 0);
 
-  const joined = textBlocks.join("\n").trim();
+  const finalText = extractTextBlocks(event.result?.content);
+  const partialText = trace?.partialText?.trim() ?? "";
+  const joined = (finalText || partialText).trim();
   if (joined) {
     const snippet = joined.length > 1200
       ? `${joined.slice(0, 1200)}\n...[truncated]`
@@ -371,17 +391,16 @@ function summarizeToolResultForUser(event: RpcEvent): string | null {
   }
 
   const dataPayload: Record<string, unknown> = {};
-  if (event.args && Object.keys(event.args).length > 0) {
-    dataPayload.args = event.args;
+  const mergedArgs = event.args ?? trace?.args;
+  if (mergedArgs && Object.keys(mergedArgs).length > 0) {
+    dataPayload.args = mergedArgs;
   }
   if (event.result) {
     const { content: _content, ...rest } = event.result;
     if (Object.keys(rest).length > 0) dataPayload.result = rest;
   }
 
-  if (Object.keys(dataPayload).length === 0) {
-    return null;
-  }
+  if (Object.keys(dataPayload).length === 0) return null;
 
   const yaml = toYaml(dataPayload).trim();
   return `tool:${tool} ${status}\n${yaml}`;
@@ -526,6 +545,7 @@ class AgentRuntime {
   private onWorkLine?: (line: string) => Promise<void>;
   private queue = Promise.resolve();
   private awaitAgentEnd?: { resolve: () => void; reject: (e: Error) => void };
+  private toolTraces = new Map<string, ToolTrace>();
 
   constructor(cwd: string, private log: Logger) {
     this.cwd = cwd;
@@ -547,14 +567,33 @@ class AgentRuntime {
       this.isStreaming = false;
       this.awaitAgentEnd?.resolve();
       this.awaitAgentEnd = undefined;
+      this.toolTraces.clear();
       return;
+    }
+
+    if (event.type === "tool_execution_start" && event.toolCallId) {
+      this.toolTraces.set(event.toolCallId, {
+        toolName: event.toolName,
+        args: event.args,
+      });
+    } else if (event.type === "tool_execution_update" && event.toolCallId) {
+      const current = this.toolTraces.get(event.toolCallId) ?? {};
+      const partialText = extractTextBlocks(event.partialResult?.content);
+      this.toolTraces.set(event.toolCallId, {
+        ...current,
+        toolName: event.toolName ?? current.toolName,
+        args: event.args ?? current.args,
+        partialText: partialText || current.partialText,
+      });
     }
 
     if (!this.onWorkLine) return;
 
     let line: string | null = null;
     if (event.type === "tool_execution_end") {
-      line = summarizeToolResultForUser(event);
+      const trace = event.toolCallId ? this.toolTraces.get(event.toolCallId) : undefined;
+      line = summarizeToolResultForUser(event, trace);
+      if (event.toolCallId) this.toolTraces.delete(event.toolCallId);
     }
 
     if (!line) return;
