@@ -18,15 +18,13 @@ type Args = {
   logLevel: LogLevel;
 };
 
-type PresageEvent = {
-  schema?: string;
-  type?: string;
-  event?: string;
-  kind?: string;
-  direction?: string;
-  timestamp?: number;
-  text?: string;
-  thread?: { kind?: string; uuid?: string; name?: string | null };
+type InteractiveResponse = {
+  ok?: boolean;
+  command?: string;
+  outbound_valid?: boolean;
+  inbound_valid?: boolean;
+  send_paused?: boolean;
+  details?: string | null;
 };
 
 type RpcCommand =
@@ -68,7 +66,11 @@ class Logger {
     return LOG_RANK[level] >= LOG_RANK[this.level];
   }
 
-  private out(level: LogLevel, message: string, meta?: Record<string, unknown>) {
+  private out(
+    level: LogLevel,
+    message: string,
+    meta?: Record<string, unknown>,
+  ) {
     if (!this.enabled(level)) return;
     const prefix = `[${new Date().toISOString()}] ${level.toUpperCase()}`;
     if (meta) console.log(prefix, message, JSON.stringify(meta));
@@ -91,7 +93,10 @@ class Logger {
 
 function parseLogLevel(value: string | undefined): LogLevel {
   if (!value) return "info";
-  if (value === "debug" || value === "info" || value === "warn" || value === "error") return value;
+  if (
+    value === "debug" || value === "info" || value === "warn" ||
+    value === "error"
+  ) return value;
   return "info";
 }
 
@@ -105,9 +110,12 @@ function parseArgs(argv: string[]): Args {
     const arg = argv[i];
     if (arg === "--uuid" && i + 1 < argv.length) uuid = argv[++i];
     else if (arg === "--presage" && i + 1 < argv.length) presage = argv[++i];
-    else if (arg === "--poll-ms" && i + 1 < argv.length) pollMs = Number(argv[++i]);
-    else if (arg === "--cwd" && i + 1 < argv.length) cwd = resolve(argv[++i]);
-    else if (arg === "--log-level" && i + 1 < argv.length) logLevel = parseLogLevel(argv[++i]);
+    else if (arg === "--poll-ms" && i + 1 < argv.length) {
+      pollMs = Number(argv[++i]);
+    } else if (arg === "--cwd" && i + 1 < argv.length) cwd = resolve(argv[++i]);
+    else if (arg === "--log-level" && i + 1 < argv.length) {
+      logLevel = parseLogLevel(argv[++i]);
+    }
   }
 
   if (!uuid || !presage) {
@@ -120,8 +128,17 @@ function parseArgs(argv: string[]): Args {
   return { uuid, presage, pollMs, cwd, logLevel };
 }
 
-async function run(command: string, args: string[], cwd?: string): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = new Deno.Command(command, { args, cwd, stdout: "piped", stderr: "piped" }).spawn();
+async function run(
+  command: string,
+  args: string[],
+  cwd?: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = new Deno.Command(command, {
+    args,
+    cwd,
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
   const [status, stdout, stderr] = await Promise.all([
     child.status,
     new Response(child.stdout).text(),
@@ -130,11 +147,164 @@ async function run(command: string, args: string[], cwd?: string): Promise<{ cod
   return { code: status.code, stdout, stderr };
 }
 
-async function sendSignal(args: Args, message: string, log?: Logger): Promise<void> {
-  const payload = message.length > 3500 ? `${message.slice(0, 3500)}\n...[truncated]` : message;
-  const result = await run(args.presage, ["send", "--uuid", args.uuid, `--message=${payload}`]);
-  if (result.code !== 0) {
-    log?.warn("Failed sending signal message", { stderr: result.stderr, stdout: result.stdout });
+class PresageInteractiveClient {
+  private child?: Deno.ChildProcess;
+  private stdinWriter?: WritableStreamDefaultWriter<Uint8Array>;
+  private pending: Array<
+    {
+      resolve: (value: InteractiveResponse) => void;
+      reject: (error: Error) => void;
+    }
+  > = [];
+
+  constructor(private presagePath: string, private log: Logger) {}
+
+  async start(): Promise<void> {
+    const child = new Deno.Command(this.presagePath, {
+      args: ["interactive"],
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+
+    this.child = child;
+    this.stdinWriter = child.stdin.getWriter();
+    this.readLines(child.stdout, (line) => this.handleStdoutLine(line));
+    this.readLines(
+      child.stderr,
+      (line) => this.log.debug("presage interactive stderr", { line }),
+    );
+
+    (async () => {
+      const status = await child.status;
+      const err = new Error(
+        `presage interactive exited with code ${status.code}`,
+      );
+      while (this.pending.length > 0) this.pending.shift()!.reject(err);
+      this.child = undefined;
+      this.stdinWriter = undefined;
+    })();
+  }
+
+  async stop(): Promise<void> {
+    try {
+      this.child?.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    if (this.stdinWriter) {
+      try {
+        await this.stdinWriter.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async readLines(
+    stream: ReadableStream<Uint8Array>,
+    onLine: (line: string) => void,
+  ): Promise<void> {
+    let buffer = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of stream) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let idx = buffer.indexOf("\n");
+      while (idx !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (line) onLine(line);
+        idx = buffer.indexOf("\n");
+      }
+    }
+    const tail = buffer.trim();
+    if (tail) onLine(tail);
+  }
+
+  private handleStdoutLine(line: string): void {
+    this.log.debug("presage interactive raw", { line });
+    let parsed: InteractiveResponse;
+    try {
+      parsed = JSON.parse(line) as InteractiveResponse;
+    } catch {
+      this.log.warn("Failed to parse interactive response", { line });
+      return;
+    }
+
+    const next = this.pending.shift();
+    if (!next) {
+      this.log.warn("Unexpected interactive output without pending command", {
+        parsed,
+      });
+      return;
+    }
+    next.resolve(parsed);
+  }
+
+  private async command(
+    payload: Record<string, unknown>,
+  ): Promise<InteractiveResponse> {
+    if (!this.stdinWriter) throw new Error("interactive stdin not available");
+    const line = `${JSON.stringify(payload)}\n`;
+    const responsePromise = new Promise<InteractiveResponse>(
+      (resolve, reject) => {
+        this.pending.push({ resolve, reject });
+      },
+    );
+    await this.stdinWriter.write(new TextEncoder().encode(line));
+    return await responsePromise;
+  }
+
+  async send(
+    recipientServiceId: string,
+    message: string,
+  ): Promise<InteractiveResponse> {
+    return await this.command({
+      command: "send",
+      recipient_service_id: recipientServiceId,
+      message,
+    });
+  }
+
+  async waitForOneMessage(): Promise<InteractiveResponse> {
+    return await this.command({ command: "wait_for_one_message" });
+  }
+}
+
+function extractIncomingText(
+  details: string | null | undefined,
+): string | null {
+  if (!details) return null;
+  const marker = " text=";
+  const idx = details.indexOf(marker);
+  if (idx === -1) return null;
+  return details.slice(idx + marker.length).trim() || null;
+}
+
+function detailsFromTarget(
+  details: string | null | undefined,
+  targetUuid: string,
+): boolean {
+  if (!details) return false;
+  const fromMarker = "from=";
+  const idx = details.indexOf(fromMarker);
+  if (idx === -1) return false;
+  const source = details.slice(idx + fromMarker.length).split(" ")[0];
+  return source === targetUuid || source === `ACI:${targetUuid}`;
+}
+
+async function sendSignal(
+  client: PresageInteractiveClient,
+  args: Args,
+  message: string,
+  log?: Logger,
+): Promise<void> {
+  const payload = message.length > 3500
+    ? `${message.slice(0, 3500)}\n...[truncated]`
+    : message;
+  const response = await client.send(args.uuid, payload);
+  if (!response.ok) {
+    log?.warn("Failed sending signal message", { response });
   }
 }
 
@@ -149,32 +319,16 @@ const IGNORE_PREFIXES = [
 export function classifyIncomingText(text: string): "message" | "ignore" {
   const normalized = text.trim().toLowerCase();
   if (!normalized) return "ignore";
-  if (normalized === "is typing..." || normalized.endsWith(" is typing...") || normalized === "/ is typing...") {
+  if (
+    normalized === "is typing..." || normalized.endsWith(" is typing...") ||
+    normalized === "/ is typing..."
+  ) {
     return "ignore";
   }
   if (IGNORE_PREFIXES.some((prefix) => normalized.startsWith(prefix))) {
     return "ignore";
   }
   return "message";
-}
-
-export function incomingFromTarget(line: string, targetUuid: string): { timestamp: number; text: string } | null {
-  let parsed: PresageEvent;
-  try {
-    parsed = JSON.parse(line) as PresageEvent;
-  } catch {
-    return null;
-  }
-  if (parsed.schema !== "presage-cli.v1") return null;
-  if (parsed.type !== "event" || parsed.event !== "message") return null;
-  if (parsed.kind !== "data_message") return null;
-  if (parsed.direction !== "received") return null;
-  if (parsed.thread?.kind !== "contact" || parsed.thread.uuid !== targetUuid) return null;
-  if (!parsed.text || typeof parsed.text !== "string") return null;
-  if (typeof parsed.timestamp !== "number") return null;
-  const text = parsed.text.trim();
-  if (classifyIncomingText(text) !== "message") return null;
-  return { timestamp: parsed.timestamp, text };
 }
 
 function isLocalCommand(text: string): boolean {
@@ -189,7 +343,10 @@ function isLocalCommand(text: string): boolean {
   );
 }
 
-export function chooseMessageAction(text: string, isStreaming: boolean): "local_command" | "prompt" | "steer" {
+export function chooseMessageAction(
+  text: string,
+  isStreaming: boolean,
+): "local_command" | "prompt" | "steer" {
   if (isLocalCommand(text)) return "local_command";
   return isStreaming ? "steer" : "prompt";
 }
@@ -207,12 +364,16 @@ function summarizeToolResultForUser(event: RpcEvent): string | null {
 
   const joined = textBlocks.join("\n").trim();
   if (joined) {
-    const snippet = joined.length > 1200 ? `${joined.slice(0, 1200)}\n...[truncated]` : joined;
+    const snippet = joined.length > 1200
+      ? `${joined.slice(0, 1200)}\n...[truncated]`
+      : joined;
     return `tool:${tool} ${status}\n${snippet}`;
   }
 
   const dataPayload: Record<string, unknown> = {};
-  if (event.args && Object.keys(event.args).length > 0) dataPayload.args = event.args;
+  if (event.args && Object.keys(event.args).length > 0) {
+    dataPayload.args = event.args;
+  }
   if (event.result) {
     const { content: _content, ...rest } = event.result;
     if (Object.keys(rest).length > 0) dataPayload.result = rest;
@@ -229,10 +390,17 @@ function summarizeToolResultForUser(event: RpcEvent): string | null {
 class RpcClient {
   private child?: Deno.ChildProcess;
   private stdinWriter?: WritableStreamDefaultWriter<Uint8Array>;
-  private pending = new Map<string, { resolve: (r: RpcResponse) => void; reject: (e: Error) => void }>();
+  private pending = new Map<
+    string,
+    { resolve: (r: RpcResponse) => void; reject: (e: Error) => void }
+  >();
   private seq = 0;
 
-  constructor(private cwd: string, private log: Logger, private onEvent: (event: RpcEvent) => void) {}
+  constructor(
+    private cwd: string,
+    private log: Logger,
+    private onEvent: (event: RpcEvent) => void,
+  ) {}
 
   async start(): Promise<void> {
     const child = new Deno.Command("deno", {
@@ -255,7 +423,10 @@ class RpcClient {
     this.child = child;
     this.stdinWriter = child.stdin.getWriter();
     this.readLines(child.stdout, (line) => this.handleStdoutLine(line));
-    this.readLines(child.stderr, (line) => this.log.debug("pi rpc stderr", { line }));
+    this.readLines(
+      child.stderr,
+      (line) => this.log.debug("pi rpc stderr", { line }),
+    );
 
     (async () => {
       const status = await child.status;
@@ -288,7 +459,10 @@ class RpcClient {
     }
   }
 
-  private async readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void): Promise<void> {
+  private async readLines(
+    stream: ReadableStream<Uint8Array>,
+    onLine: (line: string) => void,
+  ): Promise<void> {
     let buffer = "";
     const decoder = new TextDecoder();
     for await (const chunk of stream) {
@@ -358,7 +532,11 @@ class AgentRuntime {
   }
 
   async init() {
-    this.rpc = new RpcClient(this.cwd, this.log, (event) => this.handleRpcEvent(event));
+    this.rpc = new RpcClient(
+      this.cwd,
+      this.log,
+      (event) => this.handleRpcEvent(event),
+    );
     await this.rpc.start();
     await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
   }
@@ -395,7 +573,10 @@ class AgentRuntime {
     await this.rpc.send({ type: "steer", message: text });
   }
 
-  async prompt(text: string, onWorkEvent?: (line: string) => Promise<void>): Promise<string> {
+  async prompt(
+    text: string,
+    onWorkEvent?: (line: string) => Promise<void>,
+  ): Promise<string> {
     this.onWorkLine = onWorkEvent;
     this.queue = Promise.resolve();
 
@@ -435,17 +616,28 @@ class AgentRuntime {
   }
 }
 
-async function handleCommand(text: string, runtime: AgentRuntime, args: Args, log: Logger): Promise<void> {
+async function handleCommand(
+  text: string,
+  runtime: AgentRuntime,
+  signal: PresageInteractiveClient,
+  args: Args,
+  log: Logger,
+): Promise<void> {
   if (text === "/abort") {
     log.info("Handling /abort");
     await runtime.abort();
-    await sendSignal(args, "Aborted.", log);
+    await sendSignal(signal, args, "Aborted.", log);
     return;
   }
   if (text === "/new") {
     log.info("Handling /new");
     await runtime.resetSession();
-    await sendSignal(args, "Started new session (history cleared).", log);
+    await sendSignal(
+      signal,
+      args,
+      "Started new session (history cleared).",
+      log,
+    );
     return;
   }
   if (text.startsWith("/cd ")) {
@@ -453,24 +645,36 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
     log.info("Handling /cd", { requested });
     await runtime.setCwd(requested);
     await runtime.resetSession();
-    await sendSignal(args, `Changed directory to ${runtime.getCwd()} and reset history.`, log);
+    await sendSignal(
+      signal,
+      args,
+      `Changed directory to ${runtime.getCwd()} and reset history.`,
+      log,
+    );
     return;
   }
   if (text === "/pwd") {
     log.info("Handling /pwd");
-    await sendSignal(args, runtime.getCwd(), log);
+    await sendSignal(signal, args, runtime.getCwd(), log);
     return;
   }
 
   if (text.startsWith("/ls")) {
     const suffix = text.slice(3).trim();
-    const listPath = suffix ? resolve(runtime.getCwd(), suffix) : runtime.getCwd();
+    const listPath = suffix
+      ? resolve(runtime.getCwd(), suffix)
+      : runtime.getCwd();
     log.info("Handling /ls", { listPath });
 
     const res = await run("ls", ["-la", listPath], runtime.getCwd());
-    await sendSignal(args, (res.stdout || res.stderr || "(no output)").trim(), log);
+    await sendSignal(
+      signal,
+      args,
+      (res.stdout || res.stderr || "(no output)").trim(),
+      log,
+    );
     await runtime.resetSession();
-    await sendSignal(args, "History reset after /ls.", log);
+    await sendSignal(signal, args, "History reset after /ls.", log);
     return;
   }
 
@@ -483,88 +687,61 @@ async function handleCommand(text: string, runtime: AgentRuntime, args: Args, lo
 
   log.info("Handling prompt", { preview: text.slice(0, 80) });
   const reply = await runtime.prompt(text, async (workLine) => {
-    await sendSignal(args, workLine, log);
+    await sendSignal(signal, args, workLine, log);
   });
-  await sendSignal(args, reply, log);
-}
-
-async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => Promise<void> | void): Promise<void> {
-  let buffer = "";
-  const decoder = new TextDecoder();
-  for await (const chunk of stream) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let idx = buffer.indexOf("\n");
-    while (idx !== -1) {
-      const line = buffer.slice(0, idx).trim();
-      buffer = buffer.slice(idx + 1);
-      if (line) await onLine(line);
-      idx = buffer.indexOf("\n");
-    }
-  }
-  const tail = buffer.trim();
-  if (tail) await onLine(tail);
+  await sendSignal(signal, args, reply, log);
 }
 
 export function bridgeErrorSignalMessage(_error: unknown): string | null {
   return null;
 }
 
-async function streamPresageSync(
-  presagePath: string,
-  onLine: (line: string) => Promise<void>,
-  log: Logger,
-): Promise<number> {
-  const child = new Deno.Command(presagePath, {
-    args: ["--json", "sync"],
-    stdout: "piped",
-    stderr: "piped",
-  }).spawn();
-
-  const stdoutTask = readLines(child.stdout, onLine);
-  const stderrTask = readLines(child.stderr, (line) => log.debug("presage stderr", { line }));
-  const status = await child.status;
-  await Promise.all([stdoutTask, stderrTask]);
-  return status.code;
-}
-
 async function main() {
   const args = parseArgs(Deno.args);
   const log = new Logger(args.logLevel);
-  log.info("Starting signal bridge", { uuid: args.uuid, presage: args.presage, cwd: args.cwd, pollMs: args.pollMs });
+  log.info("Starting signal bridge", {
+    uuid: args.uuid,
+    presage: args.presage,
+    cwd: args.cwd,
+    pollMs: args.pollMs,
+  });
 
   const runtime = new AgentRuntime(args.cwd, log);
   await runtime.init();
 
-  const seen = new Set<number>();
+  const signal = new PresageInteractiveClient(args.presage, log);
+  await signal.start();
+
   while (true) {
     try {
-      log.info("Starting presage sync stream");
-      const code = await streamPresageSync(
-        args.presage,
-        async (line) => {
-          log.debug("presage raw", { line });
-          const msg = incomingFromTarget(line, args.uuid);
-          if (!msg) return;
-          if (seen.has(msg.timestamp)) {
-            log.debug("Skipping duplicate message", { timestamp: msg.timestamp });
-            return;
-          }
-          seen.add(msg.timestamp);
-          log.info("Accepted incoming message", { timestamp: msg.timestamp, textPreview: msg.text.slice(0, 80) });
-          await handleCommand(msg.text, runtime, args, log);
-        },
-        log,
-      );
-      log.warn("Presage sync stream exited", { code });
+      const response = await signal.waitForOneMessage();
+      if (!response.ok) {
+        log.warn("wait_for_one_message failed", { response });
+        await new Promise((r) => setTimeout(r, args.pollMs));
+        continue;
+      }
+
+      if (!detailsFromTarget(response.details, args.uuid)) {
+        log.debug("Ignoring non-target message", { details: response.details });
+        continue;
+      }
+
+      const text = extractIncomingText(response.details);
+      if (!text || classifyIncomingText(text) !== "message") {
+        continue;
+      }
+
+      log.info("Accepted incoming message", { textPreview: text.slice(0, 80) });
+      await handleCommand(text, runtime, signal, args, log);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log.error("Bridge loop error", { message });
       const signalMessage = bridgeErrorSignalMessage(error);
       if (signalMessage) {
-        await sendSignal(args, signalMessage, log);
+        await sendSignal(signal, args, signalMessage, log);
       }
+      await new Promise((r) => setTimeout(r, args.pollMs));
     }
-    await new Promise((r) => setTimeout(r, args.pollMs));
   }
 }
 
