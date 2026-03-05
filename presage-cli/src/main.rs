@@ -40,6 +40,7 @@ use presage::{
     Manager,
 };
 use presage_store_sqlite::SqliteStore;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tempfile::Builder;
 use tempfile::TempDir;
@@ -295,6 +296,8 @@ enum Cmd {
         #[clap(long, short = 'u')]
         username: String,
     },
+    #[clap(about = "Run interactive JSON loop for send/wait_for_one_message")]
+    Interactive,
     #[clap(about = "Print various statistics useful for debugging")]
     Stats,
 }
@@ -302,6 +305,198 @@ enum Cmd {
 enum Recipient {
     Contact(Uuid),
     Group(GroupMasterKeyBytes),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+enum InteractiveCommand {
+    Send {
+        recipient_service_id: String,
+        message: String,
+    },
+    WaitForOneMessage,
+}
+
+#[derive(Debug, Serialize)]
+struct InteractiveResponse<'a> {
+    ok: bool,
+    command: &'a str,
+    outbound_valid: bool,
+    inbound_valid: bool,
+    send_paused: bool,
+    details: Option<String>,
+}
+
+fn parse_interactive_service_id(input: &str) -> anyhow::Result<ServiceId> {
+    ServiceId::parse_from_service_id_string(input)
+        .ok_or_else(|| anyhow!("invalid recipient_service_id"))
+}
+
+fn parse_message_summary(content: &Content) -> String {
+    let sender = content.metadata.sender.service_id_string();
+    match &content.body {
+        ContentBody::DataMessage(DataMessage { body, .. }) => body
+            .as_ref()
+            .map(|b| format!("from={sender} text={b}"))
+            .unwrap_or_else(|| format!("from={sender} data_message")),
+        ContentBody::EditMessage(_) => format!("from={sender} edit_message"),
+        ContentBody::TypingMessage(_) => format!("from={sender} typing_message"),
+        ContentBody::ReceiptMessage(_) => format!("from={sender} receipt_message"),
+        _ => format!("from={sender} other_message"),
+    }
+}
+
+async fn wait_for_one_message<S: Store>(
+    manager: &mut Manager<S, Registered>,
+) -> anyhow::Result<Content> {
+    let messages = manager
+        .receive_messages()
+        .await
+        .context("failed to initialize messages stream")?;
+    pin_mut!(messages);
+
+    while let Some(item) = messages.next().await {
+        if let Received::Content(content) = item {
+            return Ok(*content);
+        }
+    }
+
+    bail!("message stream ended unexpectedly")
+}
+
+async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
+    let mut manager = Manager::load_registered(store).await?;
+    let stdin = io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+
+    let mut outbound_valid = true;
+    let mut inbound_valid = true;
+    let mut send_paused = false;
+
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let cmd: InteractiveCommand = match serde_json::from_str(&line) {
+            Ok(cmd) => cmd,
+            Err(error) => {
+                emit_json(json!(InteractiveResponse {
+                    ok: false,
+                    command: "invalid",
+                    outbound_valid,
+                    inbound_valid,
+                    send_paused,
+                    details: Some(format!("invalid JSON command: {error}")),
+                }));
+                continue;
+            }
+        };
+
+        match cmd {
+            InteractiveCommand::Send {
+                recipient_service_id,
+                message,
+            } => {
+                if send_paused {
+                    emit_json(json!(InteractiveResponse {
+                        ok: false,
+                        command: "send",
+                        outbound_valid,
+                        inbound_valid,
+                        send_paused,
+                        details: Some("send is paused; run wait_for_one_message first".to_string()),
+                    }));
+                    continue;
+                }
+
+                let recipient = match parse_interactive_service_id(&recipient_service_id) {
+                    Ok(recipient) => recipient,
+                    Err(error) => {
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "send",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some(error.to_string()),
+                        }));
+                        continue;
+                    }
+                };
+
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("Time went backwards")
+                    .as_millis() as u64;
+
+                let mut data_message = DataMessage {
+                    body: Some(message),
+                    ..Default::default()
+                };
+                data_message.timestamp = Some(timestamp);
+
+                match manager
+                    .send_message(recipient, ContentBody::DataMessage(data_message), timestamp)
+                    .await
+                {
+                    Ok(()) => {
+                        outbound_valid = true;
+                        emit_json(json!(InteractiveResponse {
+                            ok: true,
+                            command: "send",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: None,
+                        }));
+                    }
+                    Err(error) => {
+                        outbound_valid = false;
+                        send_paused = true;
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "send",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some(format!(
+                                "send failed; wait_for_one_message required: {error}"
+                            )),
+                        }));
+                    }
+                }
+            }
+            InteractiveCommand::WaitForOneMessage => match wait_for_one_message(&mut manager).await
+            {
+                Ok(content) => {
+                    inbound_valid = true;
+                    send_paused = false;
+                    emit_json(json!(InteractiveResponse {
+                        ok: true,
+                        command: "wait_for_one_message",
+                        outbound_valid,
+                        inbound_valid,
+                        send_paused,
+                        details: Some(parse_message_summary(&content)),
+                    }));
+                }
+                Err(error) => {
+                    inbound_valid = false;
+                    emit_json(json!(InteractiveResponse {
+                        ok: false,
+                        command: "wait_for_one_message",
+                        outbound_valid,
+                        inbound_valid,
+                        send_paused,
+                        details: Some(error.to_string()),
+                    }));
+                }
+            },
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_group_master_key(value: &str) -> anyhow::Result<GroupMasterKeyBytes> {
@@ -1145,6 +1340,9 @@ async fn run<S: Store>(subcommand: Cmd, store: S) -> anyhow::Result<()> {
                 Some(service_id) => println!("{username} => {}", service_id.service_id_string()),
                 None => println!("{username} => no matching account found"),
             }
+        }
+        Cmd::Interactive => {
+            run_interactive_mode(store).await?;
         }
         Cmd::Stats => {
             let manager = load_registered_and_receive(store).await?;
