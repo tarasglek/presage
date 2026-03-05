@@ -13,11 +13,12 @@ This skill expects a local Whisper model file at:
 
 `/home/taras/Downloads/whisper.cpp/models/ggml-base.en.bin`
 
-If missing, download a model from whisper.cpp models:
+If missing, use the local whisper source dir downloader tool:
 
-- https://github.com/ggml-org/whisper.cpp/tree/master/models
-
-Use the provided downloader there (for example `download-ggml-model.sh base.en`) or point `-m` to your local GGUF/GGML Whisper model path.
+```bash
+cd /home/taras/Downloads/whisper.cpp/models
+./download-ggml-model.sh base.en
+```
 
 ## Input
 
