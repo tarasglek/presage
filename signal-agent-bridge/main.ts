@@ -334,15 +334,26 @@ function interactiveFromTarget(
 export function messageTextForAgent(
   message: InteractiveIncomingMessage,
 ): string | null {
-  if (message.kind === "text") return message.text?.trim() || null;
-  if (message.kind === "attachment_only") {
+  const attachmentPaths = (message.attachments ?? [])
+    .map((a) => a.file_path)
+    .filter((p): p is string => typeof p === "string" && p.length > 0);
+  const attachmentRefs = attachmentPaths.map((p) => `@${p}`).join("\n");
+
+  let header: string | null = null;
+  if (message.kind === "text") {
+    header = message.text?.trim() || null;
+  } else if (message.kind === "attachment_only") {
     if (message.has_audio_attachment) {
-      const audioPath = (message.attachments ?? []).find((a) => a.is_audio)?.file_path;
-      return audioPath ? `[voice note received: ${audioPath}]` : "[voice note received]";
+      header = "[voice note received]";
+    } else {
+      const count = message.attachment_count ?? 0;
+      header = `[attachment message received${count > 0 ? `: ${count} attachment(s)` : ""}]`;
     }
-    const count = message.attachment_count ?? 0;
-    return `[attachment message received${count > 0 ? `: ${count} attachment(s)` : ""}]`;
   }
+
+  if (header && attachmentRefs) return `${header}\n${attachmentRefs}`;
+  if (header) return header;
+  if (attachmentRefs) return attachmentRefs;
   return null;
 }
 

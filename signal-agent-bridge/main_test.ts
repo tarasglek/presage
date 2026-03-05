@@ -25,16 +25,17 @@ Deno.test("chooseMessageAction routes busy normal messages to steer", () => {
   assertEquals(chooseMessageAction("/newton", true), "steer");
 });
 
-Deno.test("messageTextForAgent handles text and attachment-only audio", () => {
+Deno.test("messageTextForAgent handles text and all attachment refs", () => {
   assertEquals(
     messageTextForAgent({
       from: "ACI:abc",
       kind: "text",
       text: "hello",
-      attachment_count: 0,
+      attachment_count: 1,
       has_audio_attachment: false,
+      attachments: [{ file_path: "/tmp/a.txt", is_audio: false }],
     }),
-    "hello",
+    "hello\n@/tmp/a.txt",
   );
 
   assertEquals(
@@ -50,7 +51,7 @@ Deno.test("messageTextForAgent handles text and attachment-only audio", () => {
         },
       ],
     }),
-    "[voice note received: /tmp/presage-audio.ogg]",
+    "[voice note received]\n@/tmp/presage-audio.ogg",
   );
 
   assertEquals(
@@ -59,8 +60,12 @@ Deno.test("messageTextForAgent handles text and attachment-only audio", () => {
       kind: "attachment_only",
       attachment_count: 2,
       has_audio_attachment: false,
+      attachments: [
+        { file_path: "/tmp/a.bin", is_audio: false },
+        { file_path: "/tmp/b.bin", is_audio: false },
+      ],
     }),
-    "[attachment message received: 2 attachment(s)]",
+    "[attachment message received: 2 attachment(s)]\n@/tmp/a.bin\n@/tmp/b.bin",
   );
 });
 
