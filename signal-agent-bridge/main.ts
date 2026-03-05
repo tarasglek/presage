@@ -828,7 +828,13 @@ async function main() {
         continue;
       }
 
-      log.info("Accepted incoming message", { textPreview: finalText.slice(0, 80) });
+      const attachmentPaths = (incoming?.attachments ?? [])
+        .map((a) => a.file_path)
+        .filter((p): p is string => typeof p === "string" && p.length > 0);
+      log.info("Accepted incoming message", {
+        textPreview: finalText.slice(0, 80),
+        attachmentPaths,
+      });
       await handleCommand(finalText, runtime, signal, args, log);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
