@@ -37,7 +37,7 @@ Legacy `details` string parsing remains as a compatibility fallback.
 
 For attachment-only incoming messages:
 
-- audio attachments are mapped to `[voice note received]`
+- audio attachments are downloaded by `presage-cli interactive` and mapped to `[voice note received: <file_path>]` when available
 - other attachments are mapped to `[attachment message received: N attachment(s)]`
 
 ## Error handling

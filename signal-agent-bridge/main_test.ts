@@ -43,8 +43,14 @@ Deno.test("messageTextForAgent handles text and attachment-only audio", () => {
       kind: "attachment_only",
       attachment_count: 1,
       has_audio_attachment: true,
+      attachments: [
+        {
+          is_audio: true,
+          file_path: "/tmp/presage-audio.ogg",
+        },
+      ],
     }),
-    "[voice note received]",
+    "[voice note received: /tmp/presage-audio.ogg]",
   );
 
   assertEquals(

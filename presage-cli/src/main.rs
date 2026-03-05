@@ -340,12 +340,21 @@ enum InteractiveIncomingKind {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct InteractiveIncomingAttachment {
+    content_type: Option<String>,
+    file_name: Option<String>,
+    file_path: Option<String>,
+    is_audio: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct InteractiveIncomingMessage {
     from: String,
     kind: InteractiveIncomingKind,
     text: Option<String>,
     attachment_count: usize,
     has_audio_attachment: bool,
+    attachments: Vec<InteractiveIncomingAttachment>,
 }
 
 fn parse_interactive_service_id(input: &str) -> anyhow::Result<ServiceId> {
@@ -353,7 +362,11 @@ fn parse_interactive_service_id(input: &str) -> anyhow::Result<ServiceId> {
         .ok_or_else(|| anyhow!("invalid recipient_service_id"))
 }
 
-fn parse_interactive_incoming_message(content: &Content) -> InteractiveIncomingMessage {
+async fn parse_interactive_incoming_message<S: Store>(
+    manager: &mut Manager<S, Registered>,
+    attachments_tmp_dir: &Path,
+    content: &Content,
+) -> InteractiveIncomingMessage {
     let from = content.metadata.sender.service_id_string();
     match &content.body {
         ContentBody::DataMessage(DataMessage {
@@ -361,14 +374,58 @@ fn parse_interactive_incoming_message(content: &Content) -> InteractiveIncomingM
             attachments,
             ..
         }) => {
-            let attachment_count = attachments.len();
-            let has_audio_attachment = attachments.iter().any(|attachment| {
-                attachment
-                    .content_type
+            let mut parsed_attachments = Vec::with_capacity(attachments.len());
+            for (index, attachment_pointer) in attachments.iter().enumerate() {
+                let content_type = attachment_pointer.content_type.clone();
+                let file_name = attachment_pointer.file_name.clone();
+                let is_audio = content_type
                     .as_deref()
-                    .map(|content_type| content_type.starts_with("audio/"))
-                    .unwrap_or(false)
-            });
+                    .map(|value| value.starts_with("audio/"))
+                    .unwrap_or(false);
+
+                let file_path = match manager.get_attachment(attachment_pointer).await {
+                    Ok(attachment_data) => {
+                        let extension = mime_guess::get_mime_extensions_str(
+                            content_type.as_deref().unwrap_or("application/octet-stream"),
+                        )
+                        .and_then(|e| e.first())
+                        .unwrap_or(&"bin");
+                        let filename = file_name.clone().unwrap_or_else(|| {
+                            Local::now()
+                                .format("%Y-%m-%d-%H-%M-%s")
+                                .to_string()
+                        });
+                        let file_path = attachments_tmp_dir.join(format!(
+                            "presage-interactive-{index}-{filename}.{extension}"
+                        ));
+                        match fs::write(&file_path, &attachment_data).await {
+                            Ok(_) => Some(file_path.display().to_string()),
+                            Err(error) => {
+                                warn!(
+                                    file_path =% file_path.display(),
+                                    %error,
+                                    "failed to write interactive attachment"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "failed to fetch interactive attachment");
+                        None
+                    }
+                };
+
+                parsed_attachments.push(InteractiveIncomingAttachment {
+                    content_type,
+                    file_name,
+                    file_path,
+                    is_audio,
+                });
+            }
+
+            let attachment_count = parsed_attachments.len();
+            let has_audio_attachment = parsed_attachments.iter().any(|a| a.is_audio);
             let text = body.as_ref().map(|s| s.to_string());
             let kind = if text.is_some() {
                 InteractiveIncomingKind::Text
@@ -384,6 +441,7 @@ fn parse_interactive_incoming_message(content: &Content) -> InteractiveIncomingM
                 text,
                 attachment_count,
                 has_audio_attachment,
+                attachments: parsed_attachments,
             }
         }
         ContentBody::EditMessage(_) => InteractiveIncomingMessage {
@@ -392,6 +450,7 @@ fn parse_interactive_incoming_message(content: &Content) -> InteractiveIncomingM
             text: None,
             attachment_count: 0,
             has_audio_attachment: false,
+            attachments: vec![],
         },
         ContentBody::TypingMessage(_) => InteractiveIncomingMessage {
             from,
@@ -399,6 +458,7 @@ fn parse_interactive_incoming_message(content: &Content) -> InteractiveIncomingM
             text: None,
             attachment_count: 0,
             has_audio_attachment: false,
+            attachments: vec![],
         },
         ContentBody::ReceiptMessage(_) => InteractiveIncomingMessage {
             from,
@@ -406,6 +466,7 @@ fn parse_interactive_incoming_message(content: &Content) -> InteractiveIncomingM
             text: None,
             attachment_count: 0,
             has_audio_attachment: false,
+            attachments: vec![],
         },
         _ => InteractiveIncomingMessage {
             from,
@@ -413,6 +474,7 @@ fn parse_interactive_incoming_message(content: &Content) -> InteractiveIncomingM
             text: None,
             attachment_count: 0,
             has_audio_attachment: false,
+            attachments: vec![],
         },
     }
 }
@@ -424,6 +486,8 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
         .await
         .context("failed to initialize messages stream")?;
     pin_mut!(messages);
+
+    let interactive_attachments_tmp_dir = attachments_tmp_dir()?;
 
     let stdin = io::stdin();
     let mut lines = BufReader::new(stdin).lines();
@@ -551,7 +615,14 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                             inbound_valid,
                             send_paused,
                             details: None,
-                            message: Some(parse_interactive_incoming_message(&content)),
+                            message: Some(
+                                parse_interactive_incoming_message(
+                                    &mut manager,
+                                    interactive_attachments_tmp_dir.path(),
+                                    &content,
+                                )
+                                .await,
+                            ),
                         }));
                     }
                     None => {

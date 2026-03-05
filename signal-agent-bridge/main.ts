@@ -26,12 +26,20 @@ type InteractiveIncomingKind =
   | "receipt"
   | "other";
 
+type InteractiveIncomingAttachment = {
+  content_type?: string | null;
+  file_name?: string | null;
+  file_path?: string | null;
+  is_audio?: boolean;
+};
+
 type InteractiveIncomingMessage = {
   from: string;
   kind: InteractiveIncomingKind;
   text?: string | null;
   attachment_count?: number;
   has_audio_attachment?: boolean;
+  attachments?: InteractiveIncomingAttachment[];
 };
 
 type InteractiveResponse = {
@@ -329,7 +337,8 @@ export function messageTextForAgent(
   if (message.kind === "text") return message.text?.trim() || null;
   if (message.kind === "attachment_only") {
     if (message.has_audio_attachment) {
-      return "[voice note received]";
+      const audioPath = (message.attachments ?? []).find((a) => a.is_audio)?.file_path;
+      return audioPath ? `[voice note received: ${audioPath}]` : "[voice note received]";
     }
     const count = message.attachment_count ?? 0;
     return `[attachment message received${count > 0 ? `: ${count} attachment(s)` : ""}]`;
