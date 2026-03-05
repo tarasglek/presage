@@ -1,7 +1,8 @@
 {
   "nodeModulesDir": "auto",
   "tasks": {
-    "start": "deno run -A main.ts --uuid 0646f766-ba7e-4241-a566-7a97fe67571e --presage ../target/release/presage-cli",
+    "build-cli": "cargo build --release -p presage-cli --manifest-path ../Cargo.toml",
+    "start": "deno task build-cli && deno run -A main.ts --uuid 0646f766-ba7e-4241-a566-7a97fe67571e --presage ../target/release/presage-cli"
   },
   "imports": {
     "@mariozechner/pi-coding-agent": "npm:@mariozechner/pi-coding-agent@^0.54.1",
