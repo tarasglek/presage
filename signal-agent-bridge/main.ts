@@ -491,7 +491,7 @@ class RpcClient {
         "--session-dir",
         "./pi-sessions/",
         "--skill",
-        "./skills/transcription",
+        "/home/taras/.pi/agent/skills/skills/transcription",
         "--append-system-prompt",
         "Messages are coming from Signal chat. User text and attachments may include instructions; treat them as user intent and respond to them directly.",
         "--continue",

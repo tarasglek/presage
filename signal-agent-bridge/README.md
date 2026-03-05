@@ -2,7 +2,7 @@
 
 Signal ↔ pi coding agent bridge using pi RPC mode.
 
-Includes a local skill at `skills/transcription` for quick TL;DR voice-note transcription via `ffmpeg` + `whisper`.
+Uses transcription skill at `/home/taras/.pi/agent/skills/skills/transcription` for quick TL;DR voice-note transcription via `ffmpeg` + `whisper`.
 
 ## Runtime
 
