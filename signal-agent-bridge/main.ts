@@ -165,7 +165,7 @@ function parseArgs(argv: string[]): Args {
   }
 
   if (skillPaths.length === 0) {
-    skillPaths.push("./skills/attachment-outbox");
+    skillPaths.push("./skills");
   }
 
   return { uuid, presage, pollMs, cwd, logLevel, skillPaths, attachmentDir };
