@@ -139,7 +139,7 @@ function parseArgs(argv: string[]): Args {
   let pollMs = 1200;
   let cwd = bridgeDir;
   let logLevel: LogLevel = "info";
-  let attachmentDir = resolve(bridgeDir, "attachment-outbox");
+  let attachmentDir = "./attachment-outbox";
   const skillPaths: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -151,9 +151,9 @@ function parseArgs(argv: string[]): Args {
     else if (arg === "--log-level" && i + 1 < argv.length) {
       logLevel = parseLogLevel(argv[++i]);
     } else if (arg === "--skill" && i + 1 < argv.length) {
-      skillPaths.push(resolve(argv[++i]));
+      skillPaths.push(argv[++i]);
     } else if (arg === "--attachment-dir" && i + 1 < argv.length) {
-      attachmentDir = resolve(argv[++i]);
+      attachmentDir = argv[++i];
     }
   }
 
@@ -165,7 +165,7 @@ function parseArgs(argv: string[]): Args {
   }
 
   if (skillPaths.length === 0) {
-    skillPaths.push(resolve(bridgeDir, "skills/attachment-outbox"));
+    skillPaths.push("./skills/attachment-outbox");
   }
 
   return { uuid, presage, pollMs, cwd, logLevel, skillPaths, attachmentDir };
@@ -372,6 +372,49 @@ export function messageTextForAgent(
   return null;
 }
 
+async function listOutboxFiles(attachmentDir: string): Promise<string[]> {
+  const files: string[] = [];
+  try {
+    for await (const entry of Deno.readDir(attachmentDir)) {
+      if (!entry.isFile) continue;
+      if (entry.name.startsWith(".")) continue;
+      files.push(resolve(attachmentDir, entry.name));
+    }
+  } catch {
+    return [];
+  }
+  files.sort();
+  return files;
+}
+
+async function drainAttachmentOutbox(
+  client: PresageInteractiveClient,
+  args: Args,
+  log?: Logger,
+): Promise<void> {
+  const files = await listOutboxFiles(args.attachmentDir);
+  if (files.length === 0) return;
+
+  const response = await client.send(args.uuid, "", files);
+  if (!response.ok) {
+    log?.warn("Failed sending outbox attachments", { files, response });
+    return;
+  }
+
+  for (const file of files) {
+    try {
+      await Deno.remove(file);
+    } catch (error) {
+      log?.warn("Failed removing sent outbox attachment", {
+        file,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  log?.info("Sent outbox attachments", { count: files.length, files });
+}
+
 async function sendSignal(
   client: PresageInteractiveClient,
   args: Args,
@@ -386,6 +429,8 @@ async function sendSignal(
   if (!response.ok) {
     log?.warn("Failed sending signal message", { response });
   }
+
+  await drainAttachmentOutbox(client, args, log);
 }
 
 const IGNORE_PREFIXES = [
