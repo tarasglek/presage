@@ -313,6 +313,8 @@ enum InteractiveCommand {
     Send {
         recipient_service_id: String,
         message: String,
+        #[serde(default)]
+        attachment_filepaths: Vec<PathBuf>,
     },
     WaitForOneMessage,
 }
@@ -521,6 +523,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
             InteractiveCommand::Send {
                 recipient_service_id,
                 message,
+                attachment_filepaths,
             } => {
                 if send_paused {
                     emit_json(json!(InteractiveResponse {
@@ -556,8 +559,25 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                     .expect("Time went backwards")
                     .as_millis() as u64;
 
+                let attachments = match upload_attachments(attachment_filepaths, &manager).await {
+                    Ok(attachments) => attachments,
+                    Err(error) => {
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "send",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some(format!("attachment upload failed: {error}")),
+                            message: None,
+                        }));
+                        continue;
+                    }
+                };
+
                 let mut data_message = DataMessage {
                     body: Some(message),
+                    attachments,
                     ..Default::default()
                 };
                 data_message.timestamp = Some(timestamp);

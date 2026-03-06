@@ -288,11 +288,13 @@ class PresageInteractiveClient {
   async send(
     recipientServiceId: string,
     message: string,
+    attachmentFilepaths: string[] = [],
   ): Promise<InteractiveResponse> {
     return await this.command({
       command: "send",
       recipient_service_id: recipientServiceId,
       message,
+      attachment_filepaths: attachmentFilepaths,
     });
   }
 
@@ -362,11 +364,12 @@ async function sendSignal(
   args: Args,
   message: string,
   log?: Logger,
+  attachmentFilepaths: string[] = [],
 ): Promise<void> {
   const payload = message.length > 3500
     ? `${message.slice(0, 3500)}\n...[truncated]`
     : message;
-  const response = await client.send(args.uuid, payload);
+  const response = await client.send(args.uuid, payload, attachmentFilepaths);
   if (!response.ok) {
     log?.warn("Failed sending signal message", { response });
   }
