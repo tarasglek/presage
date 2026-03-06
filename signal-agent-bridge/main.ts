@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { stringify as toYaml } from "@std/yaml";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
@@ -132,6 +132,86 @@ function parseLogLevel(value: string | undefined): LogLevel {
   return "info";
 }
 
+export function filterPiAgentConfigFiles(paths: string[]): string[] {
+  return paths.filter((path) => path.toLowerCase().endsWith(".json"));
+}
+
+export function planMissingPiAgentConfigCopies(
+  sourceFileNames: string[],
+  existingTargetFileNames: Set<string>,
+): string[] {
+  return sourceFileNames
+    .filter((name) => name.toLowerCase().endsWith(".json"))
+    .filter((name) => !existingTargetFileNames.has(name))
+    .sort();
+}
+
+function getHomeDir(): string {
+  return Deno.env.get("HOME") ?? "~";
+}
+
+function getGlobalPiAgentDir(): string {
+  return resolve(getHomeDir(), ".pi/agent");
+}
+
+function getBridgePiAgentDir(cwd: string): string {
+  return resolve(cwd, ".pi/agent");
+}
+
+async function ensureBridgePiAgentConfig(cwd: string, log?: Logger): Promise<string> {
+  const globalAgentDir = getGlobalPiAgentDir();
+  const bridgePiAgentDir = getBridgePiAgentDir(cwd);
+  await Deno.mkdir(bridgePiAgentDir, { recursive: true });
+
+  log?.info("Prepared bridge-local Pi agent config dir", {
+    bridgePiAgentDir,
+    globalAgentDir,
+  });
+
+  let sourceEntries: string[] = [];
+  try {
+    sourceEntries = [];
+    for await (const entry of Deno.readDir(globalAgentDir)) {
+      if (!entry.isFile) continue;
+      sourceEntries.push(entry.name);
+    }
+  } catch (error) {
+    log?.warn("Failed reading global Pi agent dir for bootstrap", {
+      globalAgentDir,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return bridgePiAgentDir;
+  }
+
+  const existingTargetFiles = new Set<string>();
+  for await (const entry of Deno.readDir(bridgePiAgentDir)) {
+    if (!entry.isFile) continue;
+    existingTargetFiles.add(entry.name);
+  }
+
+  const filesToCopy = planMissingPiAgentConfigCopies(
+    sourceEntries,
+    existingTargetFiles,
+  );
+
+  for (const fileName of filesToCopy) {
+    const from = join(globalAgentDir, fileName);
+    const to = join(bridgePiAgentDir, fileName);
+    await Deno.copyFile(from, to);
+    log?.info("Bootstrapped bridge-local Pi config file", { from, to });
+  }
+
+  for (const fileName of filterPiAgentConfigFiles([...existingTargetFiles])) {
+    if (filesToCopy.includes(fileName)) continue;
+    log?.debug("Preserved existing bridge-local Pi config file", {
+      fileName,
+      path: join(bridgePiAgentDir, fileName),
+    });
+  }
+
+  return bridgePiAgentDir;
+}
+
 function parseArgs(argv: string[]): Args {
   const bridgeDir = Deno.cwd();
   let uuid = "";
@@ -166,6 +246,7 @@ function parseArgs(argv: string[]): Args {
 
   if (skillPaths.length === 0) {
     skillPaths.push("./skills");
+    skillPaths.push(join(getGlobalPiAgentDir(), "skills"));
   }
 
   return { uuid, presage, pollMs, cwd, logLevel, skillPaths, attachmentDir };
@@ -541,6 +622,7 @@ class RpcClient {
     private onEvent: (event: RpcEvent) => void,
     private skillPaths: string[],
     private attachmentDir: string,
+    private piAgentDir: string,
   ) {}
 
   async start(): Promise<void> {
@@ -570,6 +652,7 @@ class RpcClient {
       env: {
         ...Deno.env.toObject(),
         ATTACHMENT_DIR: this.attachmentDir,
+        PI_CODING_AGENT_DIR: this.piAgentDir,
       },
       stdin: "piped",
       stdout: "piped",
@@ -678,6 +761,7 @@ class RpcClient {
 class AgentRuntime {
   private rpc!: RpcClient;
   private cwd: string;
+  private piAgentDir!: string;
   private isStreaming = false;
   private onWorkLine?: (line: string) => Promise<void>;
   private queue = Promise.resolve();
@@ -694,12 +778,14 @@ class AgentRuntime {
   }
 
   async init() {
+    this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd, this.log);
     this.rpc = new RpcClient(
       this.cwd,
       this.log,
       (event) => this.handleRpcEvent(event),
       this.skillPaths,
       this.attachmentDir,
+      this.piAgentDir,
     );
     await this.rpc.start();
     await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
@@ -786,7 +872,17 @@ class AgentRuntime {
     const stat = await Deno.stat(next);
     if (!stat.isDirectory) throw new Error("not a directory");
     this.cwd = next;
-    await this.rpc.restart(this.cwd);
+    this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd, this.log);
+    await this.rpc.stop();
+    this.rpc = new RpcClient(
+      this.cwd,
+      this.log,
+      (event) => this.handleRpcEvent(event),
+      this.skillPaths,
+      this.attachmentDir,
+      this.piAgentDir,
+    );
+    await this.rpc.start();
     await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
   }
 

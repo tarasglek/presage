@@ -2,11 +2,15 @@
 
 Signal ↔ pi coding agent bridge using pi RPC mode.
 
-Uses local bridge skills (default: `./skills/attachment-outbox`) loaded via `--skill` to pi RPC.
+Uses bridge-local skills and explicitly passed global skills when launching Pi. By default the bridge passes:
+- `./skills`
+- `~/.pi/agent/skills`
 
 ## Runtime
 
-The bridge launches pi as a subprocess in RPC mode.
+The bridge launches pi as a subprocess in RPC mode using the canonical Deno npm entrypoint.
+
+Pi config is isolated under `signal-agent-bridge/.pi/agent/` via `PI_CODING_AGENT_DIR`. On startup, the bridge bootstraps missing JSON config files from `~/.pi/agent/*.json` into the bridge-local config directory without overwriting existing bridge-local files.
 
 It also exports `ATTACHMENT_DIR` to the pi process (default: `./attachment-outbox`) so skills can stage outgoing files for Signal delivery.
 

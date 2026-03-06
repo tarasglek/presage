@@ -1,58 +1,27 @@
 ---
 name: model-list
-description: List configured pi models by running pi in RPC mode and calling get_available_models.
+description: Use when listing pi models and you want a compact RPC-based summary of openai-codex and openrouter models.
 ---
 
 # Model List (RPC)
 
-Use this skill to quickly list available models from pi.
+Use this skill to quickly list Pi models for the `openai-codex` and `openrouter` providers in a compact format.
 
-## Steps
-
-1. Start pi in RPC mode (no session needed):
+## Quick script
 
 ```bash
-pi --mode rpc --no-session
+#!/usr/bin/env bash
+set -euo pipefail
+
+printf '%s\n' '{"id":"req-1","type":"get_available_models"}' \
+  | deno run -A npm:@mariozechner/pi-coding-agent --mode rpc --no-session \
+  | jq -r '
+      .data.models
+      | map(select(.provider == "openai-codex" or .provider == "openrouter"))
+      | sort_by(.provider, .id)
+      | group_by(.provider)
+      | .[]
+      | "\(.[0].provider): \([.[].id] | join(", "))"
+    '
 ```
 
-2. Send RPC command on stdin:
-
-```json
-{"id":"req-1","type":"get_available_models"}
-```
-
-3. Read response from stdout and extract `data.models`.
-
-Expected response shape:
-
-```json
-{
-  "id": "req-1",
-  "type": "response",
-  "command": "get_available_models",
-  "success": true,
-  "data": {
-    "models": [
-      {
-        "provider": "openai",
-        "id": "gpt-5",
-        "name": "GPT-5"
-      }
-    ]
-  }
-}
-```
-
-## Optional follow-ups
-
-- Current active model:
-
-```json
-{"id":"req-2","type":"get_state"}
-```
-
-- Switch model:
-
-```json
-{"id":"req-3","type":"set_model","provider":"openai","modelId":"gpt-5"}
-```

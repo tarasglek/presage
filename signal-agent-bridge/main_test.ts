@@ -3,7 +3,9 @@ import {
   bridgeErrorSignalMessage,
   chooseMessageAction,
   classifyIncomingText,
+  filterPiAgentConfigFiles,
   messageTextForAgent,
+  planMissingPiAgentConfigCopies,
 } from "./main.ts";
 
 Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
@@ -66,6 +68,31 @@ Deno.test("messageTextForAgent handles text and all attachment refs", () => {
       ],
     }),
     "[attachment message received: 2 attachment(s)]\n@/tmp/a.bin\n@/tmp/b.bin",
+  );
+});
+
+Deno.test("filterPiAgentConfigFiles keeps only .json files", () => {
+  assertEquals(
+    filterPiAgentConfigFiles([
+      "/home/taras/.pi/agent/auth.json",
+      "/home/taras/.pi/agent/settings.json",
+      "/home/taras/.pi/agent/models.jsonc",
+      "/home/taras/.pi/agent/notes.txt",
+    ]),
+    [
+      "/home/taras/.pi/agent/auth.json",
+      "/home/taras/.pi/agent/settings.json",
+    ],
+  );
+});
+
+Deno.test("planMissingPiAgentConfigCopies copies only missing json files", () => {
+  assertEquals(
+    planMissingPiAgentConfigCopies(
+      ["auth.json", "settings.json", "notes.txt", "models.jsonc"],
+      new Set(["settings.json"]),
+    ),
+    ["auth.json"],
   );
 });
 
