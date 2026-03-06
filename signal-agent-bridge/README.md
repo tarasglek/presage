@@ -2,11 +2,13 @@
 
 Signal ↔ pi coding agent bridge using pi RPC mode.
 
-Uses transcription skill at `/home/taras/.pi/agent/skills/skills/transcription` for quick TL;DR voice-note transcription via `ffmpeg` + `whisper`.
+Uses local bridge skills (default: `./skills/attachment-outbox`) loaded via `--skill` to pi RPC.
 
 ## Runtime
 
-The bridge launches pi as a subprocess in RPC mode:
+The bridge launches pi as a subprocess in RPC mode.
+
+It also exports `ATTACHMENT_DIR` to the pi process (default: `./attachment-outbox`) so skills can stage outgoing files for Signal delivery.
 
 `deno run -A npm:@mariozechner/pi-coding-agent --mode rpc --session-dir ./pi-sessions/ --continue`
 

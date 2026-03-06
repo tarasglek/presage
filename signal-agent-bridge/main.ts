@@ -16,6 +16,8 @@ type Args = {
   pollMs: number;
   cwd: string;
   logLevel: LogLevel;
+  skillPaths: string[];
+  attachmentDir: string;
 };
 
 type InteractiveIncomingKind =
@@ -131,11 +133,14 @@ function parseLogLevel(value: string | undefined): LogLevel {
 }
 
 function parseArgs(argv: string[]): Args {
+  const bridgeDir = Deno.cwd();
   let uuid = "";
   let presage = "";
   let pollMs = 1200;
-  let cwd = Deno.cwd();
+  let cwd = bridgeDir;
   let logLevel: LogLevel = "info";
+  let attachmentDir = resolve(bridgeDir, "attachment-outbox");
+  const skillPaths: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--uuid" && i + 1 < argv.length) uuid = argv[++i];
@@ -145,17 +150,25 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === "--cwd" && i + 1 < argv.length) cwd = resolve(argv[++i]);
     else if (arg === "--log-level" && i + 1 < argv.length) {
       logLevel = parseLogLevel(argv[++i]);
+    } else if (arg === "--skill" && i + 1 < argv.length) {
+      skillPaths.push(resolve(argv[++i]));
+    } else if (arg === "--attachment-dir" && i + 1 < argv.length) {
+      attachmentDir = resolve(argv[++i]);
     }
   }
 
   if (!uuid || !presage) {
     console.error(
-      "Usage: deno run -A main.ts --uuid <uuid> --presage <path> [--poll-ms 1200] [--cwd <dir>] [--log-level info]",
+      "Usage: deno run -A main.ts --uuid <uuid> --presage <path> [--poll-ms 1200] [--cwd <dir>] [--log-level info] [--skill <path>] [--attachment-dir <path>]",
     );
     Deno.exit(1);
   }
 
-  return { uuid, presage, pollMs, cwd, logLevel };
+  if (skillPaths.length === 0) {
+    skillPaths.push(resolve(bridgeDir, "skills/attachment-outbox"));
+  }
+
+  return { uuid, presage, pollMs, cwd, logLevel, skillPaths, attachmentDir };
 }
 
 async function run(
@@ -481,25 +494,36 @@ class RpcClient {
     private cwd: string,
     private log: Logger,
     private onEvent: (event: RpcEvent) => void,
+    private skillPaths: string[],
+    private attachmentDir: string,
   ) {}
 
   async start(): Promise<void> {
+    const args = [
+      "run",
+      "-A",
+      "npm:@mariozechner/pi-coding-agent",
+      "--mode",
+      "rpc",
+      "--session-dir",
+      "./pi-sessions/",
+    ];
+    for (const skillPath of this.skillPaths) {
+      args.push("--skill", skillPath);
+    }
+    args.push(
+      "--append-system-prompt",
+      "Messages are coming from Signal chat. User text and attachments may include instructions; treat them as user intent and respond to them directly.",
+      "--continue",
+    );
+
     const child = new Deno.Command("deno", {
-      args: [
-        "run",
-        "-A",
-        "npm:@mariozechner/pi-coding-agent",
-        "--mode",
-        "rpc",
-        "--session-dir",
-        "./pi-sessions/",
-        "--skill",
-        "/home/taras/.pi/agent/skills/skills/transcription",
-        "--append-system-prompt",
-        "Messages are coming from Signal chat. User text and attachments may include instructions; treat them as user intent and respond to them directly.",
-        "--continue",
-      ],
+      args,
       cwd: this.cwd,
+      env: {
+        ...Deno.env.toObject(),
+        ATTACHMENT_DIR: this.attachmentDir,
+      },
       stdin: "piped",
       stdout: "piped",
       stderr: "piped",
@@ -613,7 +637,12 @@ class AgentRuntime {
   private awaitAgentEnd?: { resolve: () => void; reject: (e: Error) => void };
   private toolTraces = new Map<string, ToolTrace>();
 
-  constructor(cwd: string, private log: Logger) {
+  constructor(
+    cwd: string,
+    private log: Logger,
+    private skillPaths: string[],
+    private attachmentDir: string,
+  ) {
     this.cwd = cwd;
   }
 
@@ -622,6 +651,8 @@ class AgentRuntime {
       this.cwd,
       this.log,
       (event) => this.handleRpcEvent(event),
+      this.skillPaths,
+      this.attachmentDir,
     );
     await this.rpc.start();
     await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
@@ -804,14 +835,23 @@ export function bridgeErrorSignalMessage(_error: unknown): string | null {
 async function main() {
   const args = parseArgs(Deno.args);
   const log = new Logger(args.logLevel);
+  await Deno.mkdir(args.attachmentDir, { recursive: true });
+
   log.info("Starting signal bridge", {
     uuid: args.uuid,
     presage: args.presage,
     cwd: args.cwd,
     pollMs: args.pollMs,
+    skillPaths: args.skillPaths,
+    attachmentDir: args.attachmentDir,
   });
 
-  const runtime = new AgentRuntime(args.cwd, log);
+  const runtime = new AgentRuntime(
+    args.cwd,
+    log,
+    args.skillPaths,
+    args.attachmentDir,
+  );
   await runtime.init();
 
   const signal = new PresageInteractiveClient(args.presage, log);
