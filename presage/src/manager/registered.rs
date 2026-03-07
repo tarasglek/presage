@@ -59,6 +59,17 @@ pub use crate::model::messages::Received;
 type ServiceCipher<S> = cipher::ServiceCipher<S>;
 type MessageSender<S> = libsignal_service::prelude::MessageSender<S>;
 
+fn describe_identified_websocket_state(
+    websocket: &SignalWebSocket<websocket::Identified>,
+) -> &'static str {
+    match (websocket.is_closed(), websocket.is_used()) {
+        (false, false) => "open idle",
+        (false, true) => "open used",
+        (true, false) => "closed idle",
+        (true, true) => "closed used",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegistrationType {
     Primary,
@@ -614,6 +625,11 @@ impl<S: Store> Manager<S, Registered> {
             future::pending::<()>().await
         };
 
+        debug!(
+            websocket_state = describe_identified_websocket_state(&identified_websocket),
+            "initialized receive loop identified websocket"
+        );
+
         let encrypted_messages = MessagePipe::from_socket(identified_websocket.clone());
 
         let init = StreamState {
@@ -924,9 +940,23 @@ impl<S: Store> Manager<S, Registered> {
                             return Some((Received::QueueEmpty, state));
                         }
                         Some(Err(error)) => {
-                            error!(%error, "unexpected error in message receiving loop")
+                            error!(
+                                %error,
+                                websocket_state = describe_identified_websocket_state(
+                                    &state.identified_websocket,
+                                ),
+                                "unexpected error in message receiving loop"
+                            )
                         }
-                        None => return None,
+                        None => {
+                            warn!(
+                                websocket_state = describe_identified_websocket_state(
+                                    &state.identified_websocket,
+                                ),
+                                "encrypted message stream ended"
+                            );
+                            return None;
+                        }
                     }
                 }
             }
