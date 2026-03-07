@@ -5,10 +5,12 @@ import {
   classifyIncomingText,
   fallbackModelForPiError,
   filterPiAgentConfigFiles,
+  formatTranscribedSignalVoiceNote,
   messageTextForAgent,
   piEventErrorSignalMessage,
   planMissingPiAgentConfigCopies,
   rewriteSessionModelFallback,
+  shouldTranscribeSignalVoiceNote,
 } from "./main.ts";
 
 Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
@@ -86,6 +88,55 @@ Deno.test("filterPiAgentConfigFiles keeps only .json files", () => {
       "/home/taras/.pi/agent/auth.json",
       "/home/taras/.pi/agent/settings.json",
     ],
+  );
+});
+
+Deno.test("shouldTranscribeSignalVoiceNote matches audio-only single attachment with no text", () => {
+  assertEquals(
+    shouldTranscribeSignalVoiceNote({
+      from: "ACI:abc",
+      kind: "attachment_only",
+      text: null,
+      attachment_count: 1,
+      has_audio_attachment: true,
+      attachments: [{ file_path: "/tmp/note.ogg", is_audio: true }],
+    }),
+    true,
+  );
+});
+
+Deno.test("shouldTranscribeSignalVoiceNote ignores text or multiple attachments", () => {
+  assertEquals(
+    shouldTranscribeSignalVoiceNote({
+      from: "ACI:abc",
+      kind: "text",
+      text: "hello",
+      attachment_count: 1,
+      has_audio_attachment: true,
+      attachments: [{ file_path: "/tmp/note.ogg", is_audio: true }],
+    }),
+    false,
+  );
+  assertEquals(
+    shouldTranscribeSignalVoiceNote({
+      from: "ACI:abc",
+      kind: "attachment_only",
+      text: null,
+      attachment_count: 2,
+      has_audio_attachment: true,
+      attachments: [
+        { file_path: "/tmp/a.ogg", is_audio: true },
+        { file_path: "/tmp/b.ogg", is_audio: true },
+      ],
+    }),
+    false,
+  );
+});
+
+Deno.test("formatTranscribedSignalVoiceNote appends provenance marker after transcript", () => {
+  assertEquals(
+    formatTranscribedSignalVoiceNote("hello world"),
+    "hello world\n\n[transcribed from signal voice note]",
   );
 });
 

@@ -485,6 +485,20 @@ function interactiveFromTarget(
   return message.from === targetUuid || message.from === `ACI:${targetUuid}`;
 }
 
+export function shouldTranscribeSignalVoiceNote(
+  message: InteractiveIncomingMessage,
+): boolean {
+  const text = message.text?.trim() ?? "";
+  if (text.length > 0) return false;
+  if ((message.attachments?.length ?? 0) !== 1) return false;
+  const attachment = message.attachments?.[0];
+  return Boolean(attachment?.is_audio && attachment.file_path);
+}
+
+export function formatTranscribedSignalVoiceNote(transcript: string): string {
+  return `${transcript.trim()}\n\n[transcribed from signal voice note]`;
+}
+
 export function messageTextForAgent(
   message: InteractiveIncomingMessage,
 ): string | null {
@@ -1039,6 +1053,20 @@ class AgentRuntime {
   }
 }
 
+async function transcribeSignalVoiceNote(
+  audioPath: string,
+  runtimeCwd: string,
+): Promise<string> {
+  const scriptPath = resolve(runtimeCwd, "scripts/transcribe-signal-voice-note.sh");
+  const res = await run(scriptPath, [audioPath], runtimeCwd);
+  if (res.code !== 0) {
+    throw new Error((res.stderr || res.stdout || "transcription failed").trim());
+  }
+  const transcript = res.stdout.trim();
+  if (!transcript) throw new Error("transcription returned empty output");
+  return transcript;
+}
+
 async function handleCommand(
   text: string,
   runtime: AgentRuntime,
@@ -1166,8 +1194,17 @@ async function main() {
         continue;
       }
 
-      const text = incoming ? messageTextForAgent(incoming) : null;
+      let text = incoming ? messageTextForAgent(incoming) : null;
       const fallbackText = !incoming ? extractIncomingText(response.details) : null;
+
+      if (incoming && shouldTranscribeSignalVoiceNote(incoming)) {
+        const audioPath = incoming.attachments?.[0]?.file_path;
+        if (audioPath) {
+          const transcript = await transcribeSignalVoiceNote(audioPath, runtime.getCwd());
+          text = formatTranscribedSignalVoiceNote(transcript);
+        }
+      }
+
       const finalText = text ?? fallbackText;
       if (!finalText || classifyIncomingText(finalText) !== "message") {
         continue;
