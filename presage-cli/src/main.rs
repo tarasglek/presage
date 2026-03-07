@@ -359,6 +359,20 @@ struct InteractiveIncomingMessage {
     attachments: Vec<InteractiveIncomingAttachment>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveReceiveAction {
+    Reconnect,
+    ContinueWaiting,
+}
+
+fn interactive_receive_action_for_content_found(found_content: bool) -> InteractiveReceiveAction {
+    if found_content {
+        InteractiveReceiveAction::ContinueWaiting
+    } else {
+        InteractiveReceiveAction::Reconnect
+    }
+}
+
 fn parse_interactive_service_id(input: &str) -> anyhow::Result<ServiceId> {
     ServiceId::parse_from_service_id_string(input)
         .ok_or_else(|| anyhow!("invalid recipient_service_id"))
@@ -483,11 +497,11 @@ async fn parse_interactive_incoming_message<S: Store>(
 
 async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
     let mut manager = Manager::load_registered(store).await?;
-    let messages = manager
+    let mut messages = manager
         .receive_messages()
         .await
-        .context("failed to initialize messages stream")?;
-    pin_mut!(messages);
+        .context("failed to initialize messages stream")?
+        .boxed_local();
 
     let interactive_attachments_tmp_dir = attachments_tmp_dir()?;
 
@@ -616,46 +630,62 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                 }
             }
             InteractiveCommand::WaitForOneMessage => {
-                let mut content: Option<Content> = None;
-                while let Some(item) = messages.next().await {
-                    if let Received::Content(next) = item {
-                        content = Some(*next);
-                        break;
+                loop {
+                    let mut content: Option<Content> = None;
+                    while let Some(item) = messages.next().await {
+                        if let Received::Content(next) = item {
+                            content = Some(*next);
+                            break;
+                        }
                     }
-                }
 
-                match content {
-                    Some(content) => {
-                        inbound_valid = true;
-                        send_paused = false;
-                        emit_json(json!(InteractiveResponse {
-                            ok: true,
-                            command: "wait_for_one_message",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
-                            details: None,
-                            message: Some(
-                                parse_interactive_incoming_message(
-                                    &mut manager,
-                                    interactive_attachments_tmp_dir.path(),
-                                    &content,
-                                )
-                                .await,
-                            ),
-                        }));
-                    }
-                    None => {
-                        inbound_valid = false;
-                        emit_json(json!(InteractiveResponse {
-                            ok: false,
-                            command: "wait_for_one_message",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
-                            details: Some("message stream ended unexpectedly".to_string()),
-                            message: None,
-                        }));
+                    match interactive_receive_action_for_content_found(content.is_some()) {
+                        InteractiveReceiveAction::ContinueWaiting => {
+                            let content = content.expect("content should exist when continuing");
+                            inbound_valid = true;
+                            send_paused = false;
+                            emit_json(json!(InteractiveResponse {
+                                ok: true,
+                                command: "wait_for_one_message",
+                                outbound_valid,
+                                inbound_valid,
+                                send_paused,
+                                details: None,
+                                message: Some(
+                                    parse_interactive_incoming_message(
+                                        &mut manager,
+                                        interactive_attachments_tmp_dir.path(),
+                                        &content,
+                                    )
+                                    .await,
+                                ),
+                            }));
+                            break;
+                        }
+                        InteractiveReceiveAction::Reconnect => {
+                            warn!("interactive message stream ended; attempting to reconnect");
+                            match manager.receive_messages().await {
+                                Ok(next_messages) => {
+                                    messages = next_messages.boxed_local();
+                                    continue;
+                                }
+                                Err(error) => {
+                                    inbound_valid = false;
+                                    emit_json(json!(InteractiveResponse {
+                                        ok: false,
+                                        command: "wait_for_one_message",
+                                        outbound_valid,
+                                        inbound_valid,
+                                        send_paused,
+                                        details: Some(format!(
+                                            "message stream ended unexpectedly and reconnect failed: {error}"
+                                        )),
+                                        message: None,
+                                    }));
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1620,7 +1650,10 @@ fn parse_base64_profile_key(s: &str) -> anyhow::Result<ProfileKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{contact_json, ensure_parent_dir_exists, render_output, Args};
+    use super::{
+        contact_json, ensure_parent_dir_exists, interactive_receive_action_for_content_found,
+        render_output, Args, InteractiveReceiveAction,
+    };
     use clap::Parser;
     use tempfile::tempdir;
 
@@ -1659,5 +1692,21 @@ mod tests {
         assert_eq!(contact["kind"], "contact");
         assert_eq!(contact["name"], "Taras Glek");
         assert_eq!(contact["uuid"], "0646f766-ba7e-4241-a566-7a97fe67571e");
+    }
+
+    #[test]
+    fn interactive_receive_reconnects_when_stream_ends_without_content() {
+        assert_eq!(
+            interactive_receive_action_for_content_found(false),
+            InteractiveReceiveAction::Reconnect
+        );
+    }
+
+    #[test]
+    fn interactive_receive_keeps_waiting_when_content_was_found() {
+        assert_eq!(
+            interactive_receive_action_for_content_found(true),
+            InteractiveReceiveAction::ContinueWaiting
+        );
     }
 }
