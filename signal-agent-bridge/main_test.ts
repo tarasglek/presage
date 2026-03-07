@@ -8,6 +8,7 @@ import {
   messageTextForAgent,
   piEventErrorSignalMessage,
   planMissingPiAgentConfigCopies,
+  rewriteSessionModelFallback,
 } from "./main.ts";
 
 Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
@@ -127,6 +128,19 @@ Deno.test("fallbackModelForPiError ignores unrelated pi errors", () => {
     fallbackModelForPiError("something else failed"),
     null,
   );
+});
+
+Deno.test("rewriteSessionModelFallback rewrites saved model_change to fallback model", () => {
+  const updated = rewriteSessionModelFallback(
+    '{"type":"model_change","provider":"openai-codex","modelId":"gpt-5.3-codex-spark"}\n' +
+      '{"message":{"provider":"openai-codex","model":"gpt-5.3-codex-spark"}}\n',
+    "openai-codex",
+    "gpt-5.3-codex-spark",
+    { provider: "openai-codex", modelId: "gpt-5.4" },
+  );
+  assertEquals(updated.includes('"modelId":"gpt-5.4"'), true);
+  assertEquals(updated.includes('"model":"gpt-5.4"'), true);
+  assertEquals(updated.includes('gpt-5.3-codex-spark'), false);
 });
 
 Deno.test("bridgeErrorSignalMessage does not forward sync errors to Signal", () => {

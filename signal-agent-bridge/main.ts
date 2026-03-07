@@ -166,6 +166,18 @@ export function fallbackModelForPiError(errorMessage: string): {
   return { provider: FALLBACK_PROVIDER, modelId: FALLBACK_MODEL_ID };
 }
 
+export function rewriteSessionModelFallback(
+  sessionText: string,
+  fromProvider: string,
+  fromModelId: string,
+  fallbackModel: { provider: string; modelId: string },
+): string {
+  return sessionText
+    .replaceAll(`"provider":"${fromProvider}"`, `"provider":"${fallbackModel.provider}"`)
+    .replaceAll(`"modelId":"${fromModelId}"`, `"modelId":"${fallbackModel.modelId}"`)
+    .replaceAll(`"model":"${fromModelId}"`, `"model":"${fallbackModel.modelId}"`);
+}
+
 export function piEventErrorSignalMessage(event: RpcEvent): string | null {
   const stopReason = event.message?.stopReason;
   const rawError = event.message?.errorMessage;
@@ -941,7 +953,8 @@ class AgentRuntime {
           provider: fallbackModel.provider,
           modelId: fallbackModel.modelId,
         });
-        await this.switchToForcedModel(fallbackModel.provider, fallbackModel.modelId);
+        await this.rewriteLatestSessionToFallbackModel(fallbackModel);
+        await this.restartRpc();
         return await this.promptWithFallback(text, onWorkEvent, true);
       }
       return this.lastPiEventError;
@@ -961,10 +974,44 @@ class AgentRuntime {
     await this.restartRpc();
   }
 
-  private async switchToForcedModel(provider: string, modelId: string) {
-    this.forcedProvider = provider;
-    this.forcedModelId = modelId;
-    await this.restartRpc();
+  private async rewriteLatestSessionToFallbackModel(
+    fallbackModel: { provider: string; modelId: string },
+  ) {
+    const sessionDir = resolve(this.cwd, "pi-sessions");
+    let latestFile: string | null = null;
+    let latestMtime = -1;
+    for await (const entry of Deno.readDir(sessionDir)) {
+      if (!entry.isFile || !entry.name.endsWith(".jsonl")) continue;
+      const path = join(sessionDir, entry.name);
+      const stat = await Deno.stat(path);
+      const mtime = stat.mtime?.getTime() ?? 0;
+      if (mtime > latestMtime) {
+        latestMtime = mtime;
+        latestFile = path;
+      }
+    }
+    if (!latestFile) return;
+    const sessionText = await Deno.readTextFile(latestFile);
+    const updated = rewriteSessionModelFallback(
+      sessionText,
+      "openai-codex",
+      "gpt-5.3-codex-spark",
+      fallbackModel,
+    );
+    const updatedAgain = rewriteSessionModelFallback(
+      updated,
+      "openai-codex",
+      "gpt-5.3-codex",
+      fallbackModel,
+    );
+    if (updatedAgain !== sessionText) {
+      await Deno.writeTextFile(latestFile, updatedAgain);
+      this.log.warn("Rewrote latest bridge session to fallback model", {
+        latestFile,
+        provider: fallbackModel.provider,
+        modelId: fallbackModel.modelId,
+      });
+    }
   }
 
   private async restartRpc() {
