@@ -1,0 +1,8 @@
+{
+  "lastChangelogVersion": "0.56.3",
+  "defaultProvider": "openai-codex",
+  "ddefaultModel": "openrouter/pony-alpha",
+  "defaultModel": "gpt-5.4",
+  "defaultThinkingLevel": "low",
+  "steeringMode": "one-at-a-time"
+}
