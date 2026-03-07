@@ -29,6 +29,7 @@ use presage::model::groups::Group;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
 use presage::proto::receipt_message;
+use presage::proto::data_message::Delete;
 use presage::proto::EditMessage;
 use presage::proto::ReceiptMessage;
 use presage::proto::SyncMessage;
@@ -316,6 +317,15 @@ enum InteractiveCommand {
         #[serde(default)]
         attachment_filepaths: Vec<PathBuf>,
     },
+    Edit {
+        recipient_service_id: String,
+        target_sent_timestamp: u64,
+        message: String,
+    },
+    Delete {
+        recipient_service_id: String,
+        target_sent_timestamp: u64,
+    },
     WaitForOneMessage,
 }
 
@@ -328,6 +338,7 @@ struct InteractiveResponse<'a> {
     send_paused: bool,
     details: Option<String>,
     message: Option<InteractiveIncomingMessage>,
+    sent_timestamp: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -352,25 +363,14 @@ struct InteractiveIncomingAttachment {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct InteractiveIncomingMessage {
     from: String,
+    thread_kind: String,
+    thread_id: String,
+    sent_timestamp: u64,
     kind: InteractiveIncomingKind,
     text: Option<String>,
     attachment_count: usize,
     has_audio_attachment: bool,
     attachments: Vec<InteractiveIncomingAttachment>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InteractiveReceiveAction {
-    Reconnect,
-    ContinueWaiting,
-}
-
-fn interactive_receive_action_for_content_found(found_content: bool) -> InteractiveReceiveAction {
-    if found_content {
-        InteractiveReceiveAction::ContinueWaiting
-    } else {
-        InteractiveReceiveAction::Reconnect
-    }
 }
 
 fn parse_interactive_service_id(input: &str) -> anyhow::Result<ServiceId> {
@@ -384,6 +384,13 @@ async fn parse_interactive_incoming_message<S: Store>(
     content: &Content,
 ) -> InteractiveIncomingMessage {
     let from = content.metadata.sender.service_id_string();
+    let sent_timestamp = content.timestamp();
+    let (thread_kind, thread_id) = match Thread::try_from(content) {
+        Ok(Thread::Contact(service_id)) => ("contact".to_string(), service_id.service_id_string()),
+        Ok(Thread::Group(master_key)) => ("group".to_string(), hex::encode(master_key)),
+        Err(_) => ("unknown".to_string(), from.clone()),
+    };
+
     match &content.body {
         ContentBody::DataMessage(DataMessage {
             body,
@@ -453,6 +460,9 @@ async fn parse_interactive_incoming_message<S: Store>(
 
             InteractiveIncomingMessage {
                 from,
+                thread_kind,
+                thread_id,
+                sent_timestamp,
                 kind,
                 text,
                 attachment_count,
@@ -461,7 +471,10 @@ async fn parse_interactive_incoming_message<S: Store>(
             }
         }
         ContentBody::EditMessage(_) => InteractiveIncomingMessage {
-            from,
+            from: from.clone(),
+            thread_kind: thread_kind.clone(),
+            thread_id: thread_id.clone(),
+            sent_timestamp,
             kind: InteractiveIncomingKind::Edit,
             text: None,
             attachment_count: 0,
@@ -469,7 +482,10 @@ async fn parse_interactive_incoming_message<S: Store>(
             attachments: vec![],
         },
         ContentBody::TypingMessage(_) => InteractiveIncomingMessage {
-            from,
+            from: from.clone(),
+            thread_kind: thread_kind.clone(),
+            thread_id: thread_id.clone(),
+            sent_timestamp,
             kind: InteractiveIncomingKind::Typing,
             text: None,
             attachment_count: 0,
@@ -477,7 +493,10 @@ async fn parse_interactive_incoming_message<S: Store>(
             attachments: vec![],
         },
         ContentBody::ReceiptMessage(_) => InteractiveIncomingMessage {
-            from,
+            from: from.clone(),
+            thread_kind: thread_kind.clone(),
+            thread_id: thread_id.clone(),
+            sent_timestamp,
             kind: InteractiveIncomingKind::Receipt,
             text: None,
             attachment_count: 0,
@@ -486,6 +505,9 @@ async fn parse_interactive_incoming_message<S: Store>(
         },
         _ => InteractiveIncomingMessage {
             from,
+            thread_kind,
+            thread_id,
+            sent_timestamp,
             kind: InteractiveIncomingKind::Other,
             text: None,
             attachment_count: 0,
@@ -497,11 +519,11 @@ async fn parse_interactive_incoming_message<S: Store>(
 
 async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
     let mut manager = Manager::load_registered(store).await?;
-    let mut messages = manager
+    let messages = manager
         .receive_messages()
         .await
-        .context("failed to initialize messages stream")?
-        .boxed_local();
+        .context("failed to initialize messages stream")?;
+    pin_mut!(messages);
 
     let interactive_attachments_tmp_dir = attachments_tmp_dir()?;
 
@@ -528,6 +550,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                     send_paused,
                     details: Some(format!("invalid JSON command: {error}")),
                     message: None,
+                    sent_timestamp: None,
                 }));
                 continue;
             }
@@ -548,6 +571,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                         send_paused,
                         details: Some("send is paused; run wait_for_one_message first".to_string()),
                         message: None,
+                        sent_timestamp: None,
                     }));
                     continue;
                 }
@@ -563,6 +587,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                             send_paused,
                             details: Some(error.to_string()),
                             message: None,
+                            sent_timestamp: None,
                         }));
                         continue;
                     }
@@ -584,6 +609,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                             send_paused,
                             details: Some(format!("attachment upload failed: {error}")),
                             message: None,
+                            sent_timestamp: None,
                         }));
                         continue;
                     }
@@ -610,6 +636,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                             send_paused,
                             details: None,
                             message: None,
+                            sent_timestamp: Some(timestamp),
                         }));
                     }
                     Err(error) => {
@@ -625,67 +652,224 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                                 "send failed; wait_for_one_message required: {error}"
                             )),
                             message: None,
+                            sent_timestamp: None,
+                        }));
+                    }
+                }
+            }
+            InteractiveCommand::Edit {
+                recipient_service_id,
+                target_sent_timestamp,
+                message,
+            } => {
+                if send_paused {
+                    emit_json(json!(InteractiveResponse {
+                        ok: false,
+                        command: "edit",
+                        outbound_valid,
+                        inbound_valid,
+                        send_paused,
+                        details: Some("send is paused; run wait_for_one_message first".to_string()),
+                        message: None,
+                        sent_timestamp: None,
+                    }));
+                    continue;
+                }
+
+                let recipient = match parse_interactive_service_id(&recipient_service_id) {
+                    Ok(recipient) => recipient,
+                    Err(error) => {
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "edit",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some(error.to_string()),
+                            message: None,
+                            sent_timestamp: None,
+                        }));
+                        continue;
+                    }
+                };
+
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("Time went backwards")
+                    .as_millis() as u64;
+
+                let mut data_message = DataMessage {
+                    body: Some(message),
+                    ..Default::default()
+                };
+                data_message.timestamp = Some(timestamp);
+
+                let edit_message = EditMessage {
+                    target_sent_timestamp: Some(target_sent_timestamp),
+                    data_message: Some(data_message),
+                };
+
+                match manager
+                    .send_message(recipient, ContentBody::EditMessage(edit_message), timestamp)
+                    .await
+                {
+                    Ok(()) => {
+                        outbound_valid = true;
+                        emit_json(json!(InteractiveResponse {
+                            ok: true,
+                            command: "edit",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: None,
+                            message: None,
+                            sent_timestamp: Some(timestamp),
+                        }));
+                    }
+                    Err(error) => {
+                        outbound_valid = false;
+                        send_paused = true;
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "edit",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some(format!(
+                                "edit failed; wait_for_one_message required: {error}"
+                            )),
+                            message: None,
+                            sent_timestamp: None,
+                        }));
+                    }
+                }
+            }
+            InteractiveCommand::Delete {
+                recipient_service_id,
+                target_sent_timestamp,
+            } => {
+                if send_paused {
+                    emit_json(json!(InteractiveResponse {
+                        ok: false,
+                        command: "delete",
+                        outbound_valid,
+                        inbound_valid,
+                        send_paused,
+                        details: Some("send is paused; run wait_for_one_message first".to_string()),
+                        message: None,
+                        sent_timestamp: None,
+                    }));
+                    continue;
+                }
+
+                let recipient = match parse_interactive_service_id(&recipient_service_id) {
+                    Ok(recipient) => recipient,
+                    Err(error) => {
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "delete",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some(error.to_string()),
+                            message: None,
+                            sent_timestamp: None,
+                        }));
+                        continue;
+                    }
+                };
+
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("Time went backwards")
+                    .as_millis() as u64;
+
+                let mut data_message = DataMessage {
+                    delete: Some(Delete {
+                        target_sent_timestamp: Some(target_sent_timestamp),
+                    }),
+                    ..Default::default()
+                };
+                data_message.timestamp = Some(timestamp);
+
+                match manager
+                    .send_message(recipient, ContentBody::DataMessage(data_message), timestamp)
+                    .await
+                {
+                    Ok(()) => {
+                        outbound_valid = true;
+                        emit_json(json!(InteractiveResponse {
+                            ok: true,
+                            command: "delete",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: None,
+                            message: None,
+                            sent_timestamp: Some(timestamp),
+                        }));
+                    }
+                    Err(error) => {
+                        outbound_valid = false;
+                        send_paused = true;
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "delete",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some(format!(
+                                "delete failed; wait_for_one_message required: {error}"
+                            )),
+                            message: None,
+                            sent_timestamp: None,
                         }));
                     }
                 }
             }
             InteractiveCommand::WaitForOneMessage => {
-                loop {
-                    let mut content: Option<Content> = None;
-                    while let Some(item) = messages.next().await {
-                        if let Received::Content(next) = item {
-                            content = Some(*next);
-                            break;
-                        }
+                let mut content: Option<Content> = None;
+                while let Some(item) = messages.next().await {
+                    if let Received::Content(next) = item {
+                        content = Some(*next);
+                        break;
                     }
+                }
 
-                    match interactive_receive_action_for_content_found(content.is_some()) {
-                        InteractiveReceiveAction::ContinueWaiting => {
-                            let content = content.expect("content should exist when continuing");
-                            inbound_valid = true;
-                            send_paused = false;
-                            emit_json(json!(InteractiveResponse {
-                                ok: true,
-                                command: "wait_for_one_message",
-                                outbound_valid,
-                                inbound_valid,
-                                send_paused,
-                                details: None,
-                                message: Some(
-                                    parse_interactive_incoming_message(
-                                        &mut manager,
-                                        interactive_attachments_tmp_dir.path(),
-                                        &content,
-                                    )
-                                    .await,
-                                ),
-                            }));
-                            break;
-                        }
-                        InteractiveReceiveAction::Reconnect => {
-                            warn!("interactive message stream ended; attempting to reconnect");
-                            match manager.receive_messages().await {
-                                Ok(next_messages) => {
-                                    messages = next_messages.boxed_local();
-                                    continue;
-                                }
-                                Err(error) => {
-                                    inbound_valid = false;
-                                    emit_json(json!(InteractiveResponse {
-                                        ok: false,
-                                        command: "wait_for_one_message",
-                                        outbound_valid,
-                                        inbound_valid,
-                                        send_paused,
-                                        details: Some(format!(
-                                            "message stream ended unexpectedly and reconnect failed: {error}"
-                                        )),
-                                        message: None,
-                                    }));
-                                    break;
-                                }
-                            }
-                        }
+                match content {
+                    Some(content) => {
+                        inbound_valid = true;
+                        send_paused = false;
+                        emit_json(json!(InteractiveResponse {
+                            ok: true,
+                            command: "wait_for_one_message",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: None,
+                            message: Some(
+                                parse_interactive_incoming_message(
+                                    &mut manager,
+                                    interactive_attachments_tmp_dir.path(),
+                                    &content,
+                                )
+                                .await,
+                            ),
+                            sent_timestamp: None,
+                        }));
+                    }
+                    None => {
+                        inbound_valid = false;
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "wait_for_one_message",
+                            outbound_valid,
+                            inbound_valid,
+                            send_paused,
+                            details: Some("message stream ended unexpectedly".to_string()),
+                            message: None,
+                            sent_timestamp: None,
+                        }));
                     }
                 }
             }
@@ -1650,10 +1834,7 @@ fn parse_base64_profile_key(s: &str) -> anyhow::Result<ProfileKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        contact_json, ensure_parent_dir_exists, interactive_receive_action_for_content_found,
-        render_output, Args, InteractiveReceiveAction,
-    };
+    use super::{contact_json, ensure_parent_dir_exists, render_output, Args};
     use clap::Parser;
     use tempfile::tempdir;
 
@@ -1692,21 +1873,5 @@ mod tests {
         assert_eq!(contact["kind"], "contact");
         assert_eq!(contact["name"], "Taras Glek");
         assert_eq!(contact["uuid"], "0646f766-ba7e-4241-a566-7a97fe67571e");
-    }
-
-    #[test]
-    fn interactive_receive_reconnects_when_stream_ends_without_content() {
-        assert_eq!(
-            interactive_receive_action_for_content_found(false),
-            InteractiveReceiveAction::Reconnect
-        );
-    }
-
-    #[test]
-    fn interactive_receive_keeps_waiting_when_content_was_found() {
-        assert_eq!(
-            interactive_receive_action_for_content_found(true),
-            InteractiveReceiveAction::ContinueWaiting
-        );
     }
 }
