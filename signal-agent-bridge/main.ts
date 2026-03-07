@@ -71,6 +71,15 @@ type RpcResponse = {
   data?: Record<string, unknown>;
 };
 
+type RpcEventMessage = {
+  content?: Array<{ type?: string; text?: string }>;
+  stopReason?: string;
+  errorMessage?: string;
+  provider?: string;
+  model?: string;
+  [key: string]: unknown;
+};
+
 type RpcEvent = {
   type: string;
   toolCallId?: string;
@@ -84,6 +93,7 @@ type RpcEvent = {
     content?: Array<{ type?: string; text?: string }>;
     [key: string]: unknown;
   };
+  message?: RpcEventMessage;
   isError?: boolean;
   assistantMessageEvent?: {
     type?: string;
@@ -130,6 +140,30 @@ function parseLogLevel(value: string | undefined): LogLevel {
     value === "error"
   ) return value;
   return "info";
+}
+
+function parsePiErrorMessageDetail(errorMessage: string): string {
+  try {
+    const parsed = JSON.parse(errorMessage) as { detail?: unknown };
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+      return parsed.detail.trim();
+    }
+  } catch {
+    // fall through to raw error message
+  }
+  return errorMessage.trim();
+}
+
+export function piEventErrorSignalMessage(event: RpcEvent): string | null {
+  const stopReason = event.message?.stopReason;
+  const rawError = event.message?.errorMessage;
+  if (stopReason !== "error" && (!rawError || !rawError.trim())) {
+    return null;
+  }
+  if (!rawError || !rawError.trim()) {
+    return "Pi request failed without an error message.";
+  }
+  return parsePiErrorMessageDetail(rawError);
 }
 
 export function filterPiAgentConfigFiles(paths: string[]): string[] {
@@ -766,6 +800,7 @@ class AgentRuntime {
   private onWorkLine?: (line: string) => Promise<void>;
   private queue = Promise.resolve();
   private awaitAgentEnd?: { resolve: () => void; reject: (e: Error) => void };
+  private lastPiEventError: string | null = null;
   private toolTraces = new Map<string, ToolTrace>();
 
   constructor(
@@ -792,7 +827,12 @@ class AgentRuntime {
   }
 
   private handleRpcEvent(event: RpcEvent): void {
-    if (event.type === "agent_start") this.isStreaming = true;
+    if (event.type === "agent_start") {
+      this.isStreaming = true;
+      this.lastPiEventError = null;
+    }
+    const piError = piEventErrorSignalMessage(event);
+    if (piError) this.lastPiEventError = piError;
     if (event.type === "agent_end") {
       this.isStreaming = false;
       this.awaitAgentEnd?.resolve();
@@ -860,6 +900,10 @@ class AgentRuntime {
     } finally {
       this.onWorkLine = undefined;
       this.awaitAgentEnd = undefined;
+    }
+
+    if (this.lastPiEventError) {
+      return this.lastPiEventError;
     }
 
     const last = await this.rpc.send({ type: "get_last_assistant_text" });

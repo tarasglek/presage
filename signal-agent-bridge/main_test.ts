@@ -5,6 +5,7 @@ import {
   classifyIncomingText,
   filterPiAgentConfigFiles,
   messageTextForAgent,
+  piEventErrorSignalMessage,
   planMissingPiAgentConfigCopies,
 } from "./main.ts";
 
@@ -93,6 +94,21 @@ Deno.test("planMissingPiAgentConfigCopies copies only missing json files", () =>
       new Set(["settings.json"]),
     ),
     ["auth.json"],
+  );
+});
+
+Deno.test("piEventErrorSignalMessage extracts model error detail for Signal", () => {
+  const msg = piEventErrorSignalMessage({
+    type: "agent_end",
+    message: {
+      stopReason: "error",
+      errorMessage:
+        '{"detail":"The \'gpt-5.3-codex-spark\' model is not supported when using Codex with a ChatGPT account."}',
+    },
+  });
+  assertEquals(
+    msg,
+    "The 'gpt-5.3-codex-spark' model is not supported when using Codex with a ChatGPT account.",
   );
 });
 
