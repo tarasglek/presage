@@ -142,6 +142,9 @@ function parseLogLevel(value: string | undefined): LogLevel {
   return "info";
 }
 
+const FALLBACK_PROVIDER = "openai-codex";
+const FALLBACK_MODEL_ID = "gpt-5.4";
+
 function parsePiErrorMessageDetail(errorMessage: string): string {
   try {
     const parsed = JSON.parse(errorMessage) as { detail?: unknown };
@@ -152,6 +155,15 @@ function parsePiErrorMessageDetail(errorMessage: string): string {
     // fall through to raw error message
   }
   return errorMessage.trim();
+}
+
+export function fallbackModelForPiError(errorMessage: string): {
+  provider: string;
+  modelId: string;
+} | null {
+  const normalized = errorMessage.toLowerCase();
+  if (!normalized.includes("model is not supported")) return null;
+  return { provider: FALLBACK_PROVIDER, modelId: FALLBACK_MODEL_ID };
 }
 
 export function piEventErrorSignalMessage(event: RpcEvent): string | null {
@@ -657,6 +669,8 @@ class RpcClient {
     private skillPaths: string[],
     private attachmentDir: string,
     private piAgentDir: string,
+    private forcedProvider?: string,
+    private forcedModelId?: string,
   ) {}
 
   async start(): Promise<void> {
@@ -673,6 +687,9 @@ class RpcClient {
     ];
     for (const skillPath of this.skillPaths) {
       args.push("--skill", skillPath);
+    }
+    if (this.forcedProvider && this.forcedModelId) {
+      args.push("--provider", this.forcedProvider, "--model", this.forcedModelId);
     }
     args.push(
       "--append-system-prompt",
@@ -796,6 +813,8 @@ class AgentRuntime {
   private rpc!: RpcClient;
   private cwd: string;
   private piAgentDir!: string;
+  private forcedProvider?: string;
+  private forcedModelId?: string;
   private isStreaming = false;
   private onWorkLine?: (line: string) => Promise<void>;
   private queue = Promise.resolve();
@@ -821,6 +840,8 @@ class AgentRuntime {
       this.skillPaths,
       this.attachmentDir,
       this.piAgentDir,
+      this.forcedProvider,
+      this.forcedModelId,
     );
     await this.rpc.start();
     await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
@@ -886,6 +907,14 @@ class AgentRuntime {
     text: string,
     onWorkEvent?: (line: string) => Promise<void>,
   ): Promise<string> {
+    return await this.promptWithFallback(text, onWorkEvent, false);
+  }
+
+  private async promptWithFallback(
+    text: string,
+    onWorkEvent: ((line: string) => Promise<void>) | undefined,
+    hasRetriedFallback: boolean,
+  ): Promise<string> {
     this.onWorkLine = onWorkEvent;
     this.queue = Promise.resolve();
 
@@ -903,6 +932,18 @@ class AgentRuntime {
     }
 
     if (this.lastPiEventError) {
+      const fallbackModel = hasRetriedFallback
+        ? null
+        : fallbackModelForPiError(this.lastPiEventError);
+      if (fallbackModel) {
+        this.log.warn("Retrying prompt with fallback model after unsupported-model error", {
+          fromError: this.lastPiEventError,
+          provider: fallbackModel.provider,
+          modelId: fallbackModel.modelId,
+        });
+        await this.switchToForcedModel(fallbackModel.provider, fallbackModel.modelId);
+        return await this.promptWithFallback(text, onWorkEvent, true);
+      }
       return this.lastPiEventError;
     }
 
@@ -917,6 +958,16 @@ class AgentRuntime {
     if (!stat.isDirectory) throw new Error("not a directory");
     this.cwd = next;
     this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd, this.log);
+    await this.restartRpc();
+  }
+
+  private async switchToForcedModel(provider: string, modelId: string) {
+    this.forcedProvider = provider;
+    this.forcedModelId = modelId;
+    await this.restartRpc();
+  }
+
+  private async restartRpc() {
     await this.rpc.stop();
     this.rpc = new RpcClient(
       this.cwd,
@@ -925,6 +976,8 @@ class AgentRuntime {
       this.skillPaths,
       this.attachmentDir,
       this.piAgentDir,
+      this.forcedProvider,
+      this.forcedModelId,
     );
     await this.rpc.start();
     await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });

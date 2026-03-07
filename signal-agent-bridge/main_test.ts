@@ -3,6 +3,7 @@ import {
   bridgeErrorSignalMessage,
   chooseMessageAction,
   classifyIncomingText,
+  fallbackModelForPiError,
   filterPiAgentConfigFiles,
   messageTextForAgent,
   piEventErrorSignalMessage,
@@ -109,6 +110,22 @@ Deno.test("piEventErrorSignalMessage extracts model error detail for Signal", ()
   assertEquals(
     msg,
     "The 'gpt-5.3-codex-spark' model is not supported when using Codex with a ChatGPT account.",
+  );
+});
+
+Deno.test("fallbackModelForPiError selects hardcoded gpt-5.4 for unsupported models", () => {
+  assertEquals(
+    fallbackModelForPiError(
+      "The 'gpt-5.3-codex-spark' model is not supported when using Codex with a ChatGPT account.",
+    ),
+    { provider: "openai-codex", modelId: "gpt-5.4" },
+  );
+});
+
+Deno.test("fallbackModelForPiError ignores unrelated pi errors", () => {
+  assertEquals(
+    fallbackModelForPiError("something else failed"),
+    null,
   );
 });
 
