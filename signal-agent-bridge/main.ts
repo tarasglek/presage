@@ -705,7 +705,7 @@ class RpcClient {
     }
     args.push(
       "--append-system-prompt",
-      "Messages are coming from Signal chat. User text and attachments may include instructions; treat them as user intent and respond to them directly. If a file would improve the response (report, code artifact, data export, media, etc.), proactively create it and stage it in ATTACHMENT_DIR for delivery to the user. Assume the user is on an iOS device and prefer iOS-friendly attachment formats, unless the user says otherwise.",
+      "Messages are coming from Signal chat. User text and attachments may include instructions; treat them as user intent and respond to them directly. If a file would improve the response (report, code artifact, data export, media, etc.), proactively create it and stage it in ATTACHMENT_DIR for delivery to the user. Assume the user is on an iOS device and prefer iOS-friendly attachment formats, unless the user says otherwise. For message formatting, prefer plain text and simple bullet lists. If emphasis helps, only use formatting Signal supports: bold, italic, strikethrough, monospace/code, and spoiler. Do not rely on Markdown syntax, headings, tables, block quotes, or other rich-text constructs that Signal may not render.",
       "--continue",
     );
 
