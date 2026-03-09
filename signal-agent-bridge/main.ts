@@ -142,8 +142,17 @@ function parseLogLevel(value: string | undefined): LogLevel {
   return "info";
 }
 
-const FALLBACK_PROVIDER = "openai-codex";
-const FALLBACK_MODEL_ID = "gpt-5.4";
+interface SettingsJson {
+  defaultProvider?: string;
+  defaultModel?: string;
+  [key: string]: unknown;
+}
+
+async function loadSettings(): Promise<SettingsJson> {
+  const settingsPath = resolve(getGlobalPiAgentDir(), "settings.json");
+  const content = await Deno.readTextFile(settingsPath);
+  return JSON.parse(content) as SettingsJson;
+}
 
 function parsePiErrorMessageDetail(errorMessage: string): string {
   try {
@@ -157,13 +166,20 @@ function parsePiErrorMessageDetail(errorMessage: string): string {
   return errorMessage.trim();
 }
 
-export function fallbackModelForPiError(errorMessage: string): {
+export async function fallbackModelForPiError(errorMessage: string): Promise<{
   provider: string;
   modelId: string;
-} | null {
+} | null> {
   const normalized = errorMessage.toLowerCase();
   if (!normalized.includes("model is not supported")) return null;
-  return { provider: FALLBACK_PROVIDER, modelId: FALLBACK_MODEL_ID };
+
+  const settings = await loadSettings();
+  const provider = settings.defaultProvider;
+  const model = settings.defaultModel;
+
+  if (!provider || !model) return null;
+
+  return { provider, modelId: model };
 }
 
 export function rewriteSessionModelFallback(
@@ -960,7 +976,7 @@ class AgentRuntime {
     if (this.lastPiEventError) {
       const fallbackModel = hasRetriedFallback
         ? null
-        : fallbackModelForPiError(this.lastPiEventError);
+        : await fallbackModelForPiError(this.lastPiEventError);
       if (fallbackModel) {
         this.log.warn("Retrying prompt with fallback model after unsupported-model error", {
           fromError: this.lastPiEventError,
