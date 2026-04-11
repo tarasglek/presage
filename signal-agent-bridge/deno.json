@@ -2,6 +2,7 @@
   "nodeModulesDir": "auto",
   "tasks": {
     "build-cli": "cargo build --release -p presage-cli --manifest-path ../Cargo.toml",
+    "install-service": "mkdir -p ~/.config/systemd/user && sed \"s|{{WORKING_DIR}}|$PWD|g\" systemd/signal-agent-bridge.service > ~/.config/systemd/user/signal-agent-bridge.service && systemctl --user daemon-reload && systemctl --user enable signal-agent-bridge.service && systemctl --user restart signal-agent-bridge.service",
     "start": "deno task build-cli && mkdir -p logs && touch logs/bridge.log && bash -lc 'tail -n +1 -F logs/bridge.log & T=$!; trap \"kill $T\" EXIT; deno run -A main.ts --uuid 0646f766-ba7e-4241-a566-7a97fe67571e --presage ../target/release/presage-cli \"$@\" > logs/bridge.log 2>&1' _"
   },
   "imports": {

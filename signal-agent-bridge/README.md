@@ -6,6 +6,14 @@ Uses bridge-local skills and explicitly passed global skills when launching Pi. 
 - `./skills`
 - `~/.pi/agent/skills`
 
+## Running the Bridge
+
+The bridge is designed to run as a systemd user service.
+
+1.  **Build the CLI**: `deno task build-cli`
+2.  **Install/Update and Start**: `deno task install-service`
+3.  **View Logs**: `journalctl --user -u signal-agent-bridge.service -f`
+
 ## Runtime
 
 The bridge launches pi as a subprocess in RPC mode using the canonical Deno npm entrypoint.
