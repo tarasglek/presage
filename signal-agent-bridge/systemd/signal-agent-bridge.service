@@ -8,6 +8,7 @@ WorkingDirectory={{WORKING_DIR}}
 ExecStart=/usr/bin/env deno run -A main.ts --uuid 0646f766-ba7e-4241-a566-7a97fe67571e --presage {{WORKING_DIR}}/../target/release/presage-cli
 Restart=always
 RestartSec=10
+RuntimeMaxSec=3600
 
 [Install]
 WantedBy=default.target
