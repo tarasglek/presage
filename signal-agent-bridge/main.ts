@@ -1113,11 +1113,10 @@ async function handleCommand(
     const requested = text.slice(4).trim();
     log.info("Handling /cd", { requested });
     await runtime.setCwd(requested);
-    await runtime.resetSession();
     await sendSignal(
       signal,
       args,
-      `Changed directory to ${runtime.getCwd()} and reset history.`,
+      `Changed directory to ${runtime.getCwd()}.`,
       log,
     );
     return;
@@ -1142,8 +1141,6 @@ async function handleCommand(
       (res.stdout || res.stderr || "(no output)").trim(),
       log,
     );
-    await runtime.resetSession();
-    await sendSignal(signal, args, "History reset after /ls.", log);
     return;
   }
 
