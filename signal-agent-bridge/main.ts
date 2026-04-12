@@ -371,7 +371,7 @@ class PresageInteractiveClient {
     this.readLines(child.stdout, (line) => this.handleStdoutLine(line));
     this.readLines(
       child.stderr,
-      (line) => this.log.debug("presage interactive stderr", { line }),
+      (line) => this.log.warn("presage interactive stderr", { line }),
     );
 
     (async () => {
@@ -760,10 +760,7 @@ class RpcClient {
     this.readLines(
       child.stderr,
       (line) => {
-        this.log.debug("pi rpc stderr", { line });
-        if (line.toLowerCase().includes("error") || line.toLowerCase().includes("failed")) {
-          this.log.warn("pi rpc stderr (potential error)", { line });
-        }
+        this.log.warn("pi rpc stderr", { line });
       },
     );
 
