@@ -3,7 +3,7 @@ import {
   isBashTimeout,
   MAX_BASH_TIMEOUT_SECONDS,
   validateBashCall,
-} from "./chat-control-ext.ts";
+} from "../.pi/extensions/chat-control-ext.ts";
 
 Deno.test("validateBashCall - missing timeout", () => {
   const error = validateBashCall({ command: "ls" });
