@@ -120,11 +120,12 @@ export default function (pi: ExtensionAPI) {
       if (startedAt) {
         const elapsedMs = Date.now() - startedAt;
         if (isBashTimeout(event.input, elapsedMs, event.isError)) {
-          for (const content of event.output.content) {
+          event.output.content = event.output.content.map((content) => {
             if (content.type === "text") {
-              content.text += TIMEOUT_NOTE;
+              return { ...content, text: content.text + TIMEOUT_NOTE };
             }
-          }
+            return content;
+          });
         }
       }
     }
