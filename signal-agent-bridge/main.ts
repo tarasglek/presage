@@ -1092,6 +1092,20 @@ async function handleCommand(
   args: Args,
   log: Logger,
 ): Promise<void> {
+  if (text === "/h" || text === "/help") {
+    log.info("Handling /help");
+    const helpText = [
+      "Available commands:",
+      "/h, /help - Show this help message",
+      "/abort - Abort the current request",
+      "/new - Start a new session (history cleared)",
+      "/cd <path> - Change working directory and reset session",
+      "/pwd - Print current working directory",
+      "/ls [path] - Run `ls -la` and reset session",
+    ].join("\n");
+    await sendSignal(signal, args, helpText, log);
+    return;
+  }
   if (text === "/abort") {
     log.info("Handling /abort");
     await runtime.abort();
