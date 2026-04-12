@@ -101,37 +101,18 @@ type RpcEvent = {
   };
 };
 
-class Logger {
-  constructor(private level: LogLevel) {}
-
-  private enabled(level: LogLevel): boolean {
-    return LOG_RANK[level] >= LOG_RANK[this.level];
-  }
-
-  private out(
-    level: LogLevel,
-    message: string,
-    meta?: Record<string, unknown>,
-  ) {
-    if (!this.enabled(level)) return;
-    const prefix = `[${new Date().toISOString()}] ${level.toUpperCase()}`;
-    if (meta) console.log(prefix, message, JSON.stringify(meta));
-    else console.log(prefix, message);
-  }
-
-  debug(message: string, meta?: Record<string, unknown>) {
-    this.out("debug", message, meta);
-  }
-  info(message: string, meta?: Record<string, unknown>) {
-    this.out("info", message, meta);
-  }
-  warn(message: string, meta?: Record<string, unknown>) {
-    this.out("warn", message, meta);
-  }
-  error(message: string, meta?: Record<string, unknown>) {
-    this.out("error", message, meta);
-  }
+function log(level: "debug" | "info" | "warn" | "error", message: string, meta?: Record<string, unknown>) {
+  const prefix = `[${new Date().toISOString()}] ${level.toUpperCase()}`;
+  if (meta) console.log(prefix, message, JSON.stringify(meta));
+  else console.log(prefix, message);
 }
+
+const logger = {
+  debug: (m: string, meta?: Record<string, unknown>) => log("debug", m, meta),
+  info: (m: string, meta?: Record<string, unknown>) => log("info", m, meta),
+  warn: (m: string, meta?: Record<string, unknown>) => log("warn", m, meta),
+  error: (m: string, meta?: Record<string, unknown>) => log("error", m, meta),
+};
 
 function parseLogLevel(value: string | undefined): LogLevel {
   if (!value) return "info";
@@ -232,12 +213,12 @@ function getBridgePiAgentDir(cwd: string): string {
   return resolve(cwd, ".pi/agent");
 }
 
-async function ensureBridgePiAgentConfig(cwd: string, log?: Logger): Promise<string> {
+async function ensureBridgePiAgentConfig(cwd: string): Promise<string> {
   const globalAgentDir = getGlobalPiAgentDir();
   const bridgePiAgentDir = getBridgePiAgentDir(cwd);
   await Deno.mkdir(bridgePiAgentDir, { recursive: true });
 
-  log?.info("Prepared bridge-local Pi agent config dir", {
+  logger.info("Prepared bridge-local Pi agent config dir", {
     bridgePiAgentDir,
     globalAgentDir,
   });
@@ -250,7 +231,7 @@ async function ensureBridgePiAgentConfig(cwd: string, log?: Logger): Promise<str
       sourceEntries.push(entry.name);
     }
   } catch (error) {
-    log?.warn("Failed reading global Pi agent dir for bootstrap", {
+    logger.warn("Failed reading global Pi agent dir for bootstrap", {
       globalAgentDir,
       error: error instanceof Error ? error.message : String(error),
     });
@@ -272,12 +253,12 @@ async function ensureBridgePiAgentConfig(cwd: string, log?: Logger): Promise<str
     const from = join(globalAgentDir, fileName);
     const to = join(bridgePiAgentDir, fileName);
     await Deno.copyFile(from, to);
-    log?.info("Bootstrapped bridge-local Pi config file", { from, to });
+    logger.info("Bootstrapped bridge-local Pi config file", { from, to });
   }
 
   for (const fileName of filterPiAgentConfigFiles([...existingTargetFiles])) {
     if (filesToCopy.includes(fileName)) continue;
-    log?.debug("Preserved existing bridge-local Pi config file", {
+    logger.debug("Preserved existing bridge-local Pi config file", {
       fileName,
       path: join(bridgePiAgentDir, fileName),
     });
@@ -355,10 +336,10 @@ class PresageInteractiveClient {
     }
   > = [];
 
-  constructor(private presagePath: string, private log: Logger) {}
+  constructor(private presagePath: string) {}
 
   async start(): Promise<void> {
-    this.log.info("Starting presage interactive client");
+    logger.info("Starting presage interactive client");
     const child = new Deno.Command(this.presagePath, {
       args: ["interactive"],
       stdin: "piped",
@@ -382,7 +363,7 @@ class PresageInteractiveClient {
   }
 
   async stop(): Promise<void> {
-    this.log.info("Stopping presage interactive client");
+    logger.info("Stopping presage interactive client");
     try {
       this.child?.kill("SIGTERM");
     } catch {
@@ -418,18 +399,18 @@ class PresageInteractiveClient {
   }
 
   private handleStdoutLine(line: string): void {
-    this.log.debug("presage interactive raw", { line });
+    logger.debug("presage interactive raw", { line });
     let parsed: InteractiveResponse;
     try {
       parsed = JSON.parse(line) as InteractiveResponse;
     } catch {
-      this.log.warn("Failed to parse interactive response", { line });
+      logger.warn("Failed to parse interactive response", { line });
       return;
     }
 
     const next = this.pending.shift();
     if (!next) {
-      this.log.warn("Unexpected interactive output without pending command", {
+      logger.warn("Unexpected interactive output without pending command", {
         parsed,
       });
       return;
@@ -557,14 +538,13 @@ async function listOutboxFiles(attachmentDir: string): Promise<string[]> {
 async function drainAttachmentOutbox(
   client: PresageInteractiveClient,
   args: Args,
-  log?: Logger,
 ): Promise<void> {
   const files = await listOutboxFiles(args.attachmentDir);
   if (files.length === 0) return;
 
   const response = await client.send(args.uuid, "", files);
   if (!response.ok) {
-    log?.warn("Failed sending outbox attachments", { files, response });
+    logger.warn("Failed sending outbox attachments", { files, response });
     return;
   }
 
@@ -572,21 +552,20 @@ async function drainAttachmentOutbox(
     try {
       await Deno.remove(file);
     } catch (error) {
-      log?.warn("Failed removing sent outbox attachment", {
+      logger.warn("Failed removing sent outbox attachment", {
         file,
         error: error instanceof Error ? error.message : String(error),
       });
     }
   }
 
-  log?.info("Sent outbox attachments", { count: files.length, files });
+  logger.info("Sent outbox attachments", { count: files.length, files });
 }
 
 async function sendSignal(
   client: PresageInteractiveClient,
   args: Args,
   message: string,
-  log?: Logger,
   attachmentFilepaths: string[] = [],
 ): Promise<void> {
   const payload = message.length > 3500
@@ -594,10 +573,10 @@ async function sendSignal(
     : message;
   const response = await client.send(args.uuid, payload, attachmentFilepaths);
   if (!response.ok) {
-    log?.warn("Failed sending signal message", { response });
+    logger.warn("Failed sending signal message", { response });
   }
 
-  await drainAttachmentOutbox(client, args, log);
+  await drainAttachmentOutbox(client, args);
 }
 
 const IGNORE_PREFIXES = [
@@ -704,7 +683,6 @@ class RpcClient {
 
   constructor(
     private cwd: string,
-    private log: Logger,
     private onEvent: (event: RpcEvent) => void,
     private skillPaths: string[],
     private attachmentDir: string,
@@ -757,7 +735,7 @@ class RpcClient {
     (async () => {
       const status = await child.status;
       if (status.code !== 0) {
-        this.log.error(`pi rpc process exited with non-zero code`, { code: status.code });
+        logger.error(`pi rpc process exited with non-zero code`, { code: status.code });
       }
       const err = new Error(`pi rpc process exited with code ${status.code}`);
       for (const { reject } of this.pending.values()) reject(err);
@@ -809,12 +787,12 @@ class RpcClient {
   }
 
   private handleStdoutLine(line: string): void {
-    this.log.debug(`pi rpc raw ${line}`);
+    logger.debug(`pi rpc raw ${line}`);
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
-      this.log.warn("Failed to parse pi rpc line", { line });
+      logger.warn("Failed to parse pi rpc line", { line });
       return;
     }
 
@@ -863,7 +841,6 @@ class AgentRuntime {
 
   constructor(
     cwd: string,
-    private log: Logger,
     private skillPaths: string[],
     private attachmentDir: string,
   ) {
@@ -871,10 +848,9 @@ class AgentRuntime {
   }
 
   async init() {
-    this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd, this.log);
+    this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd);
     this.rpc = new RpcClient(
       this.cwd,
-      this.log,
       (event) => this.handleRpcEvent(event),
       this.skillPaths,
       this.attachmentDir,
@@ -975,7 +951,7 @@ class AgentRuntime {
         ? null
         : await fallbackModelForPiError(this.lastPiEventError);
       if (fallbackModel) {
-        this.log.warn("Retrying prompt with fallback model after unsupported-model error", {
+        logger.warn("Retrying prompt with fallback model after unsupported-model error", {
           fromError: this.lastPiEventError,
           provider: fallbackModel.provider,
           modelId: fallbackModel.modelId,
@@ -997,7 +973,7 @@ class AgentRuntime {
     const stat = await Deno.stat(next);
     if (!stat.isDirectory) throw new Error("not a directory");
     this.cwd = next;
-    this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd, this.log);
+    this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd);
     await this.restartRpc();
   }
 
@@ -1033,7 +1009,7 @@ class AgentRuntime {
     );
     if (updatedAgain !== sessionText) {
       await Deno.writeTextFile(latestFile, updatedAgain);
-      this.log.warn("Rewrote latest bridge session to fallback model", {
+      logger.warn("Rewrote latest bridge session to fallback model", {
         latestFile,
         provider: fallbackModel.provider,
         modelId: fallbackModel.modelId,
@@ -1045,7 +1021,6 @@ class AgentRuntime {
     await this.rpc.stop();
     this.rpc = new RpcClient(
       this.cwd,
-      this.log,
       (event) => this.handleRpcEvent(event),
       this.skillPaths,
       this.attachmentDir,
@@ -1085,10 +1060,9 @@ async function handleCommand(
   runtime: AgentRuntime,
   signal: PresageInteractiveClient,
   args: Args,
-  log: Logger,
 ): Promise<void> {
   if (text === "/h" || text === "/help") {
-    log.info("Handling /help");
+    logger.info("Handling /help");
     const helpText = [
       "Available commands:",
       "/h, /help - Show this help message",
@@ -1098,41 +1072,39 @@ async function handleCommand(
       "/pwd - Print current working directory",
       "/ls [path] - Run `ls -la` and reset session",
     ].join("\n");
-    await sendSignal(signal, args, helpText, log);
+    await sendSignal(signal, args, helpText);
     return;
   }
   if (text === "/abort") {
-    log.info("Handling /abort");
+    logger.info("Handling /abort");
     await runtime.abort();
-    await sendSignal(signal, args, "Aborted.", log);
+    await sendSignal(signal, args, "Aborted.");
     return;
   }
   if (text === "/new") {
-    log.info("Handling /new");
+    logger.info("Handling /new");
     await runtime.resetSession();
     await sendSignal(
       signal,
       args,
       "Started new session (history cleared).",
-      log,
     );
     return;
   }
   if (text.startsWith("/cd ")) {
     const requested = text.slice(4).trim();
-    log.info("Handling /cd", { requested });
+    logger.info("Handling /cd", { requested });
     await runtime.setCwd(requested);
     await sendSignal(
       signal,
       args,
       `Changed directory to ${runtime.getCwd()}.`,
-      log,
     );
     return;
   }
   if (text === "/pwd") {
-    log.info("Handling /pwd");
-    await sendSignal(signal, args, runtime.getCwd(), log);
+    logger.info("Handling /pwd");
+    await sendSignal(signal, args, runtime.getCwd());
     return;
   }
 
@@ -1141,30 +1113,29 @@ async function handleCommand(
     const listPath = suffix
       ? resolve(runtime.getCwd(), suffix)
       : runtime.getCwd();
-    log.info("Handling /ls", { listPath });
+    logger.info("Handling /ls", { listPath });
 
     const res = await run("ls", ["-la", listPath], runtime.getCwd());
     await sendSignal(
       signal,
       args,
       (res.stdout || res.stderr || "(no output)").trim(),
-      log,
     );
     return;
   }
 
   const action = chooseMessageAction(text, runtime.getStreaming());
   if (action === "steer") {
-    log.info("Handling steer (busy)", { preview: text.slice(0, 80) });
+    logger.info("Handling steer (busy)", { preview: text.slice(0, 80) });
     await runtime.steer(text);
     return;
   }
 
-  log.info("Handling prompt", { preview: text.slice(0, 80) });
+  logger.info("Handling prompt", { preview: text.slice(0, 80) });
   const reply = await runtime.prompt(text, async (workLine) => {
-    await sendSignal(signal, args, workLine, log);
+    await sendSignal(signal, args, workLine);
   });
-  await sendSignal(signal, args, reply, log);
+  await sendSignal(signal, args, reply);
 }
 
 export function bridgeErrorSignalMessage(_error: unknown): string | null {
@@ -1173,10 +1144,9 @@ export function bridgeErrorSignalMessage(_error: unknown): string | null {
 
 async function main() {
   const args = parseArgs(Deno.args);
-  const log = new Logger(args.logLevel);
   await Deno.mkdir(args.attachmentDir, { recursive: true });
 
-  log.info("Starting signal bridge", {
+  logger.info("Starting signal bridge", {
     uuid: args.uuid,
     presage: args.presage,
     cwd: args.cwd,
@@ -1187,13 +1157,12 @@ async function main() {
 
   const runtime = new AgentRuntime(
     args.cwd,
-    log,
     args.skillPaths,
     args.attachmentDir,
   );
   await runtime.init();
 
-  const signal = new PresageInteractiveClient(args.presage, log);
+  let signal = new PresageInteractiveClient(args.presage);
   await signal.start();
 
   while (true) {
@@ -1201,7 +1170,7 @@ async function main() {
       const response = await signal.waitForOneMessage();
       if (!response.ok) {
         await signal.stop();
-        signal = new PresageInteractiveClient(args.presage, log);
+        signal = new PresageInteractiveClient(args.presage);
         await signal.start();
         await new Promise((r) => setTimeout(r, args.pollMs));
         continue;
@@ -1213,7 +1182,7 @@ async function main() {
         : detailsFromTarget(response.details, args.uuid);
 
       if (!isTarget) {
-        log.debug("Ignoring non-target message", {
+        logger.debug("Ignoring non-target message", {
           details: response.details,
           incoming,
         });
@@ -1239,17 +1208,17 @@ async function main() {
       const attachmentPaths = (incoming?.attachments ?? [])
         .map((a) => a.file_path)
         .filter((p): p is string => typeof p === "string" && p.length > 0);
-      log.info("Accepted incoming message", {
+      logger.info("Accepted incoming message", {
         textPreview: finalText.slice(0, 80),
         attachmentPaths,
       });
-      await handleCommand(finalText, runtime, signal, args, log);
+      await handleCommand(finalText, runtime, signal, args);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      log.error("Bridge loop error", { message });
+      logger.error("Bridge loop error", { message });
       const signalMessage = bridgeErrorSignalMessage(error);
       if (signalMessage) {
-        await sendSignal(signal, args, signalMessage, log);
+        await sendSignal(signal, args, signalMessage);
       }
       await new Promise((r) => setTimeout(r, args.pollMs));
     }
