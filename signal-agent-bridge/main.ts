@@ -727,7 +727,7 @@ class RpcClient {
       "--session-dir",
       "./pi-sessions/",
       "--extension",
-      resolve(this.cwd, ".pi/extensions/model-llm-tools.ts"),
+      resolve(this.cwd, ".pi/extensions/chat-control-ext.ts"),
     ];
     for (const skillPath of this.skillPaths) {
       args.push("--skill", skillPath);
