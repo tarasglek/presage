@@ -759,11 +759,19 @@ class RpcClient {
     this.readLines(child.stdout, (line) => this.handleStdoutLine(line));
     this.readLines(
       child.stderr,
-      (line) => this.log.debug("pi rpc stderr", { line }),
+      (line) => {
+        this.log.debug("pi rpc stderr", { line });
+        if (line.toLowerCase().includes("error") || line.toLowerCase().includes("failed")) {
+          this.log.warn("pi rpc stderr (potential error)", { line });
+        }
+      },
     );
 
     (async () => {
       const status = await child.status;
+      if (status.code !== 0) {
+        this.log.error(`pi rpc process exited with non-zero code`, { code: status.code });
+      }
       const err = new Error(`pi rpc process exited with code ${status.code}`);
       for (const { reject } of this.pending.values()) reject(err);
       this.pending.clear();
