@@ -363,16 +363,12 @@ class PresageInteractiveClient {
       args: ["interactive"],
       stdin: "piped",
       stdout: "piped",
-      stderr: "piped",
+      stderr: "inherit",
     }).spawn();
 
     this.child = child;
     this.stdinWriter = child.stdin.getWriter();
     this.readLines(child.stdout, (line) => this.handleStdoutLine(line));
-    this.readLines(
-      child.stderr,
-      (line) => this.log.warn("presage interactive stderr", { line }),
-    );
 
     (async () => {
       const status = await child.status;
@@ -751,18 +747,12 @@ class RpcClient {
       },
       stdin: "piped",
       stdout: "piped",
-      stderr: "piped",
+      stderr: "inherit",
     }).spawn();
 
     this.child = child;
     this.stdinWriter = child.stdin.getWriter();
     this.readLines(child.stdout, (line) => this.handleStdoutLine(line));
-    this.readLines(
-      child.stderr,
-      (line) => {
-        this.log.warn("pi rpc stderr", { line });
-      },
-    );
 
     (async () => {
       const status = await child.status;
