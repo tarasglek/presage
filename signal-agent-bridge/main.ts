@@ -358,6 +358,7 @@ class PresageInteractiveClient {
   constructor(private presagePath: string, private log: Logger) {}
 
   async start(): Promise<void> {
+    this.log.info("Starting presage interactive client");
     const child = new Deno.Command(this.presagePath, {
       args: ["interactive"],
       stdin: "piped",
@@ -385,6 +386,7 @@ class PresageInteractiveClient {
   }
 
   async stop(): Promise<void> {
+    this.log.info("Stopping presage interactive client");
     try {
       this.child?.kill("SIGTERM");
     } catch {
@@ -1192,7 +1194,9 @@ async function main() {
     try {
       const response = await signal.waitForOneMessage();
       if (!response.ok) {
-        log.warn("wait_for_one_message failed", { response });
+        await signal.stop();
+        signal = new PresageInteractiveClient(args.presage, log);
+        await signal.start();
         await new Promise((r) => setTimeout(r, args.pollMs));
         continue;
       }
