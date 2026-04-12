@@ -48,7 +48,7 @@ The bridge is designed to run as a systemd user service.
 ```
 
 ## Status
-- [ ] Create `systemd/signal-agent-bridge.service`
-- [ ] Update `deno.json` with `install-service` task
-- [ ] Update `README.md`
-- [ ] Verify installation with `deno task install-service`
+- [x] Create `systemd/signal-agent-bridge.service`
+- [x] Update `deno.json` with `install-service` task
+- [x] Update `README.md`
+- [x] Verify installation with `deno task install-service`
