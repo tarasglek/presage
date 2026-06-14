@@ -400,6 +400,12 @@ If no files changed, do not create an empty commit.
 
 ---
 
+## Compatibility findings
+
+Task 7 search found no deprecated `reasoningEffortMap`, `thinkingLevelMap`, or local `registerProvider(...)` definitions in bridge-owned runtime files. The only local Pi settings matches were current settings keys in `.pi/agent/settings.json`: `defaultThinkingLevel` and `enabledModels`. The `.pi/agent/settings.json` changes were pre-existing local state and were intentionally not staged by this upgrade.
+
+---
+
 ### Task 8: Deploy and verify the user service — OPERATOR APPROVAL REQUIRED
 
 **Stop before this task and ask the user for approval.** This restarts the live user service and may send/receive real Signal messages.
