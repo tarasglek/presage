@@ -156,6 +156,23 @@ async function optionalString(
   }
 }
 
+function parseNpmVersion(spec: string | null): string | null {
+  if (!spec) return null;
+  const match = spec.match(/@(\d+\.\d+\.\d+(?:[-+][^@]+)?)$/);
+  return match?.[1] ?? null;
+}
+
+function parseCargoPackageVersion(cargoToml: string | null): string | null {
+  if (!cargoToml) return null;
+  const match = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+  return match?.[1] ?? null;
+}
+
+function versionOrUnknown(value: string | null, date?: string | null): string {
+  if (!value) return "unknown";
+  return date ? `${value} (${date})` : value;
+}
+
 export async function buildRuntimeVersionsEvent(
   deps: RuntimeVersionsDeps,
 ): Promise<Record<string, unknown>> {
@@ -164,6 +181,9 @@ export async function buildRuntimeVersionsEvent(
   const readTextFile = deps.readTextFile ?? Deno.readTextFile;
   const denoConfig = await optionalString(async () =>
     readTextFile(join(deps.cwd, "deno.json"))
+  );
+  const cargoToml = await optionalString(async () =>
+    readTextFile(join(dirname(deps.cwd), "presage-cli", "Cargo.toml"))
   );
   let piPackage: string | null = null;
   if (denoConfig) {
@@ -175,14 +195,36 @@ export async function buildRuntimeVersionsEvent(
     }
   }
 
+  const bridgeGitHead = await optionalString(() =>
+    runGit(["rev-parse", "--short", "HEAD"])
+  );
+  const bridgeGitDate = await optionalString(() =>
+    runGit(["show", "-s", "--format=%cs", "HEAD"])
+  );
+  const presageUpstream = await optionalString(() =>
+    runGit(["rev-parse", "--short", "origin/main"])
+  );
+  const presageUpstreamDate = await optionalString(() =>
+    runGit(["show", "-s", "--format=%cs", "origin/main"])
+  );
+  const presageCliVersion = parseCargoPackageVersion(cargoToml);
+  const piVersion = parseNpmVersion(piPackage);
+
   return {
     event: "runtime_versions",
-    gitHead: await optionalString(() =>
-      runGit(["rev-parse", "--short", "HEAD"])
-    ),
-    originMain: await optionalString(() =>
-      runGit(["rev-parse", "--short", "origin/main"])
-    ),
+    summary: `bridge ${
+      versionOrUnknown(bridgeGitHead, bridgeGitDate)
+    }, presage upstream ${
+      versionOrUnknown(presageUpstream, presageUpstreamDate)
+    }, presage-cli ${versionOrUnknown(presageCliVersion)}, pi ${
+      versionOrUnknown(piVersion)
+    }`,
+    bridgeGitHead,
+    bridgeGitDate,
+    presageUpstream,
+    presageUpstreamDate,
+    presageCliVersion,
+    piVersion,
     piPackage,
     presagePath: deps.presagePath,
   };

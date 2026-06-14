@@ -90,32 +90,53 @@ Deno.test("traceLogPath uses logs directory when trace logging enabled", () => {
   assertEquals(traceLogPath("/repo/attachments", true), "/repo/logs/trace.log");
 });
 
-Deno.test("buildRuntimeVersionsEvent reports git refs and pi package", async () => {
+Deno.test("buildRuntimeVersionsEvent reports human readable versions", async () => {
+  const readPaths: string[] = [];
   const event = await buildRuntimeVersionsEvent({
     cwd: "/repo/signal-agent-bridge",
     presagePath: "/repo/target/release/presage-cli",
     runGit: async (args: string[]) => {
       if (args.join(" ") === "rev-parse --short HEAD") return "abc1234\n";
+      if (args.join(" ") === "show -s --format=%cs HEAD") return "2026-06-14\n";
       if (args.join(" ") === "rev-parse --short origin/main") {
         return "def5678\n";
+      }
+      if (args.join(" ") === "show -s --format=%cs origin/main") {
+        return "2026-06-12\n";
       }
       throw new Error(`unexpected git args: ${args.join(" ")}`);
     },
     readTextFile: async (path: string) => {
-      assertEquals(path, "/repo/signal-agent-bridge/deno.json");
-      return JSON.stringify({
-        imports: {
-          "@mariozechner/pi-coding-agent":
-            "npm:@mariozechner/pi-coding-agent@0.73.1",
-        },
-      });
+      readPaths.push(path);
+      if (path === "/repo/signal-agent-bridge/deno.json") {
+        return JSON.stringify({
+          imports: {
+            "@mariozechner/pi-coding-agent":
+              "npm:@mariozechner/pi-coding-agent@0.73.1",
+          },
+        });
+      }
+      if (path === "/repo/presage-cli/Cargo.toml") {
+        return '[package]\nname = "presage-cli"\nversion = "0.8.0-dev"\n';
+      }
+      throw new Error(`unexpected read path: ${path}`);
     },
   });
 
+  assertEquals(readPaths, [
+    "/repo/signal-agent-bridge/deno.json",
+    "/repo/presage-cli/Cargo.toml",
+  ]);
   assertEquals(event, {
     event: "runtime_versions",
-    gitHead: "abc1234",
-    originMain: "def5678",
+    summary:
+      "bridge abc1234 (2026-06-14), presage upstream def5678 (2026-06-12), presage-cli 0.8.0-dev, pi 0.73.1",
+    bridgeGitHead: "abc1234",
+    bridgeGitDate: "2026-06-14",
+    presageUpstream: "def5678",
+    presageUpstreamDate: "2026-06-12",
+    presageCliVersion: "0.8.0-dev",
+    piVersion: "0.73.1",
     piPackage: "npm:@mariozechner/pi-coding-agent@0.73.1",
     presagePath: "/repo/target/release/presage-cli",
   });
@@ -133,8 +154,14 @@ Deno.test("buildRuntimeVersionsEvent tolerates unavailable metadata", async () =
 
   assertEquals(event, {
     event: "runtime_versions",
-    gitHead: null,
-    originMain: null,
+    summary:
+      "bridge unknown, presage upstream unknown, presage-cli unknown, pi unknown",
+    bridgeGitHead: null,
+    bridgeGitDate: null,
+    presageUpstream: null,
+    presageUpstreamDate: null,
+    presageCliVersion: null,
+    piVersion: null,
     piPackage: null,
     presagePath: "/repo/target/release/presage-cli",
   });
