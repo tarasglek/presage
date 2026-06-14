@@ -1,3 +1,8 @@
 .pi/agent/auth.json
-.pi/agent/sessions/
+.pi/agent/extensions
+.pi/agent/models.json
+.pi/agent/sessions
+.pi/agent/skills
+.pi/agent/trust.json
+ATTACHMENT_DIR/
 logs/
