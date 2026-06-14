@@ -5,7 +5,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory={{WORKING_DIR}}
-ExecStart=/usr/bin/env deno run -A main.ts --uuid 0646f766-ba7e-4241-a566-7a97fe67571e --presage {{WORKING_DIR}}/../target/release/presage-cli
+ExecStart=/usr/bin/bash -lc '[ -f /etc/profile ] && . /etc/profile; [ -f ~/.profile ] && . ~/.profile; [ -f ~/.bash_profile ] && . ~/.bash_profile; [ -f ~/.bashrc ] && . ~/.bashrc; cd "{{WORKING_DIR}}" && exec deno run -A main.ts --uuid 0646f766-ba7e-4241-a566-7a97fe67571e --presage "{{WORKING_DIR}}/../target/release/presage-cli"'
 Restart=always
 RestartSec=10
 RuntimeMaxSec=3600

@@ -14,8 +14,11 @@ trap 'rm -rf "$workdir"' EXIT
 wav_file="$workdir/input.wav"
 out_prefix="$workdir/transcription"
 
-ffmpeg -y -i "$audio_file" -ar 16000 -ac 1 "$wav_file" >/dev/null 2>&1
-whisper -m "$model" -f "$wav_file" -l en -otxt -of "$out_prefix" >/dev/null 2>&1
+ffmpeg="/usr/bin/ffmpeg"
+whisper="/home/taras/.local/bin/whisper"
+
+"$ffmpeg" -y -i "$audio_file" -ar 16000 -ac 1 "$wav_file" >/dev/null 2>&1
+"$whisper" -m "$model" -f "$wav_file" -l en -otxt -of "$out_prefix" >/dev/null 2>&1
 
 transcript_file="$out_prefix.txt"
 if [[ ! -s "$transcript_file" ]]; then
