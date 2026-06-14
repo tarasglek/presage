@@ -476,6 +476,16 @@ git commit -m "docs: note pi 0.73.1 service verification"
 
 ---
 
+## Live verification notes
+
+After applying the Pi 0.73.1 extension API compatibility fix, the user service was restarted successfully. Fresh `systemctl --user status signal-agent-bridge.service` showed the Deno bridge, Pi subprocess, and Presage interactive subprocess running. Fresh journal logs after restart showed `bridge_start`, bridge-local Pi config preparation, and `presage_client_start` with no TypeBox import failures, extension load failures, Pi RPC process exits, parse errors, crashes, or panics.
+
+`deno test -A` passed with 39 tests and 0 failures. `deno cache main.ts` succeeded. Direct extension import printed `ok`.
+
+The real inbound Signal chat exchange and extension-tool exercise require an actual message from the configured target Signal chat. No documented safe non-interactive path exists in this repository to synthesize that inbound target message, so that manual chat exchange remains the only unverified rollout item.
+
+---
+
 ### Task 9: Final cleanup and plan commit
 
 **Files:**
