@@ -7,7 +7,7 @@
   },
   "imports": {
     "@mariozechner/pi-coding-agent": "npm:@mariozechner/pi-coding-agent@0.73.1",
-    "@sinclair/typebox": "npm:@sinclair/typebox@^0.34.28",
+    "typebox": "npm:typebox@^1.1.24",
     "@std/assert": "jsr:@std/assert@1",
     "@std/yaml": "jsr:@std/yaml@^1.0.9"
   }
