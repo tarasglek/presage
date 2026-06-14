@@ -102,7 +102,11 @@ type RpcEvent = {
   };
 };
 
-function log(level: "debug" | "info" | "warn" | "error", message: string, meta?: Record<string, unknown>) {
+function log(
+  level: "debug" | "info" | "warn" | "error",
+  message: string,
+  meta?: Record<string, unknown>,
+) {
   const prefix = `[${new Date().toISOString()}] ${level.toUpperCase()}`;
   if (meta) console.log(prefix, message, JSON.stringify(meta));
   else console.log(prefix, message);
@@ -121,6 +125,67 @@ function logOperatorEvent(
   meta?: Record<string, unknown>,
 ): void {
   logger[level](event, meta);
+}
+
+type RuntimeVersionsDeps = {
+  cwd: string;
+  presagePath: string;
+  runGit?: (args: string[]) => Promise<string>;
+  readTextFile?: (path: string) => Promise<string>;
+};
+
+async function runGitCommand(cwd: string, args: string[]): Promise<string> {
+  const output = await new Deno.Command("git", {
+    args,
+    cwd,
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!output.success) throw new Error(`git ${args.join(" ")} failed`);
+  return new TextDecoder().decode(output.stdout);
+}
+
+async function optionalString(
+  fn: () => Promise<string>,
+): Promise<string | null> {
+  try {
+    const value = (await fn()).trim();
+    return value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function buildRuntimeVersionsEvent(
+  deps: RuntimeVersionsDeps,
+): Promise<Record<string, unknown>> {
+  const runGit = deps.runGit ??
+    ((args: string[]) => runGitCommand(deps.cwd, args));
+  const readTextFile = deps.readTextFile ?? Deno.readTextFile;
+  const denoConfig = await optionalString(async () =>
+    readTextFile(join(deps.cwd, "deno.json"))
+  );
+  let piPackage: string | null = null;
+  if (denoConfig) {
+    try {
+      const parsed = JSON.parse(denoConfig);
+      piPackage = parsed?.imports?.["@mariozechner/pi-coding-agent"] ?? null;
+    } catch {
+      piPackage = null;
+    }
+  }
+
+  return {
+    event: "runtime_versions",
+    gitHead: await optionalString(() =>
+      runGit(["rev-parse", "--short", "HEAD"])
+    ),
+    originMain: await optionalString(() =>
+      runGit(["rev-parse", "--short", "origin/main"])
+    ),
+    piPackage,
+    presagePath: deps.presagePath,
+  };
 }
 
 export function traceLoggingEnabled(
@@ -154,7 +219,12 @@ function writeTraceRecord(source: string, line: string): void {
     line,
   }) + "\n";
   traceWriteQueue = traceWriteQueue
-    .then(() => Deno.writeTextFile(activeTraceLogPath!, record, { append: true, create: true }))
+    .then(() =>
+      Deno.writeTextFile(activeTraceLogPath!, record, {
+        append: true,
+        create: true,
+      })
+    )
     .catch((error) => {
       logger.warn("trace_write_error", { error: summarizeErrorForLog(error) });
     });
@@ -193,10 +263,12 @@ function parsePiErrorMessageDetail(errorMessage: string): string {
   return errorMessage.trim();
 }
 
-export async function fallbackModelForPiError(errorMessage: string): Promise<{
-  provider: string;
-  modelId: string;
-} | null> {
+export async function fallbackModelForPiError(errorMessage: string): Promise<
+  {
+    provider: string;
+    modelId: string;
+  } | null
+> {
   const normalized = errorMessage.toLowerCase();
   if (!normalized.includes("model is not supported")) return null;
 
@@ -216,9 +288,18 @@ export function rewriteSessionModelFallback(
   fallbackModel: { provider: string; modelId: string },
 ): string {
   return sessionText
-    .replaceAll(`"provider":"${fromProvider}"`, `"provider":"${fallbackModel.provider}"`)
-    .replaceAll(`"modelId":"${fromModelId}"`, `"modelId":"${fallbackModel.modelId}"`)
-    .replaceAll(`"model":"${fromModelId}"`, `"model":"${fallbackModel.modelId}"`);
+    .replaceAll(
+      `"provider":"${fromProvider}"`,
+      `"provider":"${fallbackModel.provider}"`,
+    )
+    .replaceAll(
+      `"modelId":"${fromModelId}"`,
+      `"modelId":"${fallbackModel.modelId}"`,
+    )
+    .replaceAll(
+      `"model":"${fromModelId}"`,
+      `"model":"${fallbackModel.modelId}"`,
+    );
 }
 
 export function piEventErrorSignalMessage(event: RpcEvent): string | null {
@@ -311,11 +392,13 @@ async function getEntryIsDirectory(path: string): Promise<boolean> {
   }
 }
 
-async function createSymlink(target: string, path: string, isDir: boolean): Promise<void> {
+async function createSymlink(
+  target: string,
+  path: string,
+  isDir: boolean,
+): Promise<void> {
   const type = Deno.build.os === "windows"
-    ? isDir
-      ? "junction"
-      : "file"
+    ? isDir ? "junction" : "file"
     : isDir
     ? "dir"
     : "file";
@@ -415,11 +498,14 @@ async function ensureBridgePiAgentConfig(cwd: string): Promise<string> {
   try {
     await syncBridgePiAgentConfig(globalAgentDir, bridgePiAgentDir);
   } catch (error) {
-    logger.warn("Failed syncing global Pi agent config into bridge-local config dir", {
-      globalAgentDir,
-      bridgePiAgentDir,
-      error: error instanceof Error ? error.message : String(error),
-    });
+    logger.warn(
+      "Failed syncing global Pi agent config into bridge-local config dir",
+      {
+        globalAgentDir,
+        bridgePiAgentDir,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
   }
 
   return bridgePiAgentDir;
@@ -675,7 +761,9 @@ export function messageTextForAgent(
       header = "[voice note received]";
     } else {
       const count = message.attachment_count ?? 0;
-      header = `[attachment message received${count > 0 ? `: ${count} attachment(s)` : ""}]`;
+      header = `[attachment message received${
+        count > 0 ? `: ${count} attachment(s)` : ""
+      }]`;
     }
   }
 
@@ -709,7 +797,8 @@ export function summarizeIncomingForLog(message: InteractiveIncomingMessage): {
     from: message.from ?? null,
     kind: message.kind ?? null,
     text: summarizeLoggedText(message.text ?? null),
-    attachmentCount: message.attachment_count ?? message.attachments?.length ?? 0,
+    attachmentCount: message.attachment_count ?? message.attachments?.length ??
+      0,
     hasAudioAttachment: Boolean(message.has_audio_attachment),
   };
 }
@@ -903,7 +992,10 @@ function extractTextBlocks(
     .trim();
 }
 
-function summarizeToolResultForUser(event: RpcEvent, trace?: ToolTrace): string | null {
+function summarizeToolResultForUser(
+  event: RpcEvent,
+  trace?: ToolTrace,
+): string | null {
   // User-facing Signal messages must be human-readable; never dump raw JSON blobs.
   // Structured payloads from pi are rendered as YAML.
   // https://docs.deno.com/runtime/reference/std/yaml/
@@ -971,7 +1063,12 @@ class RpcClient {
       args.push("--skill", skillPath);
     }
     if (this.forcedProvider && this.forcedModelId) {
-      args.push("--provider", this.forcedProvider, "--model", this.forcedModelId);
+      args.push(
+        "--provider",
+        this.forcedProvider,
+        "--model",
+        this.forcedModelId,
+      );
     }
     args.push(
       "--append-system-prompt",
@@ -1175,7 +1272,9 @@ class AgentRuntime {
     let line: string | null = null;
     let toolName: string | null = null;
     if (event.type === "tool_execution_end") {
-      const trace = event.toolCallId ? this.toolTraces.get(event.toolCallId) : undefined;
+      const trace = event.toolCallId
+        ? this.toolTraces.get(event.toolCallId)
+        : undefined;
       toolName = event.toolName ?? trace?.toolName ?? null;
       line = summarizeToolResultForUser(event, trace);
       if (event.toolCallId) this.toolTraces.delete(event.toolCallId);
@@ -1244,11 +1343,14 @@ class AgentRuntime {
         ? null
         : await fallbackModelForPiError(this.lastPiEventError);
       if (fallbackModel) {
-        logger.warn("Retrying prompt with fallback model after unsupported-model error", {
-          fromError: this.lastPiEventError,
-          provider: fallbackModel.provider,
-          modelId: fallbackModel.modelId,
-        });
+        logger.warn(
+          "Retrying prompt with fallback model after unsupported-model error",
+          {
+            fromError: this.lastPiEventError,
+            provider: fallbackModel.provider,
+            modelId: fallbackModel.modelId,
+          },
+        );
         await this.rewriteLatestSessionToFallbackModel(fallbackModel);
         await this.restartRpc();
         return await this.promptWithFallback(text, onWorkEvent, true);
@@ -1342,10 +1444,15 @@ async function transcribeSignalVoiceNote(
   audioPath: string,
   runtimeCwd: string,
 ): Promise<string> {
-  const scriptPath = resolve(runtimeCwd, "scripts/transcribe-signal-voice-note.sh");
+  const scriptPath = resolve(
+    runtimeCwd,
+    "scripts/transcribe-signal-voice-note.sh",
+  );
   const res = await run(scriptPath, [audioPath], runtimeCwd);
   if (res.code !== 0) {
-    throw new Error((res.stderr || res.stdout || "transcription failed").trim());
+    throw new Error(
+      (res.stderr || res.stdout || "transcription failed").trim(),
+    );
   }
   const transcript = res.stdout.trim();
   if (!transcript) throw new Error("transcription returned empty output");
@@ -1459,6 +1566,11 @@ async function main() {
     traceEnabled,
     tracePath,
   });
+  const runtimeVersions = await buildRuntimeVersionsEvent({
+    cwd: args.cwd,
+    presagePath: args.presage,
+  });
+  logger.info(String(runtimeVersions.event), runtimeVersions);
 
   const runtime = new AgentRuntime(
     args.cwd,
@@ -1500,12 +1612,17 @@ async function main() {
       }
 
       let text = incoming ? messageTextForAgent(incoming) : null;
-      const fallbackText = !incoming ? extractIncomingText(response.details) : null;
+      const fallbackText = !incoming
+        ? extractIncomingText(response.details)
+        : null;
 
       if (incoming && shouldTranscribeSignalVoiceNote(incoming)) {
         const audioPath = incoming.attachments?.[0]?.file_path;
         if (audioPath) {
-          const transcript = await transcribeSignalVoiceNote(audioPath, runtime.getCwd());
+          const transcript = await transcribeSignalVoiceNote(
+            audioPath,
+            runtime.getCwd(),
+          );
           text = formatTranscribedSignalVoiceNote(transcript);
         }
       }
@@ -1522,7 +1639,9 @@ async function main() {
       }
 
       const attachmentCount = (incoming?.attachments ?? [])
-        .filter((a) => typeof a.file_path === "string" && a.file_path.length > 0)
+        .filter((a) =>
+          typeof a.file_path === "string" && a.file_path.length > 0
+        )
         .length;
       logger.info("incoming_message_accepted", {
         message: incoming ? summarizeIncomingForLog(incoming) : null,

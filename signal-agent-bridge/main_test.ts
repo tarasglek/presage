@@ -2,11 +2,14 @@ import { assertEquals, assertExists, assertRejects } from "@std/assert";
 import { dirname, join, resolve } from "node:path";
 import {
   bridgeErrorSignalMessage,
-  formatSignalPayload,
+  buildPromptStartLogEvent,
+  buildRuntimeVersionsEvent,
+  buildSignalSendEndEvent,
   chooseMessageAction,
   classifyIncomingText,
   fallbackModelForPiError,
   filterPiAgentConfigFiles,
+  formatSignalPayload,
   formatTranscribedSignalVoiceNote,
   messageTextForAgent,
   piEventErrorSignalMessage,
@@ -17,11 +20,9 @@ import {
   summarizeIncomingForLog,
   summarizeLoggedText,
   summarizeSendResponse,
-  buildPromptStartLogEvent,
-  buildSignalSendEndEvent,
+  syncBridgePiAgentConfig,
   traceLoggingEnabled,
   traceLogPath,
-  syncBridgePiAgentConfig,
 } from "./main.ts";
 
 Deno.test("formatSignalPayload preserves long final replies", () => {
@@ -87,6 +88,56 @@ Deno.test("traceLogPath returns null when trace logging disabled", () => {
 
 Deno.test("traceLogPath uses logs directory when trace logging enabled", () => {
   assertEquals(traceLogPath("/repo/attachments", true), "/repo/logs/trace.log");
+});
+
+Deno.test("buildRuntimeVersionsEvent reports git refs and pi package", async () => {
+  const event = await buildRuntimeVersionsEvent({
+    cwd: "/repo/signal-agent-bridge",
+    presagePath: "/repo/target/release/presage-cli",
+    runGit: async (args: string[]) => {
+      if (args.join(" ") === "rev-parse --short HEAD") return "abc1234\n";
+      if (args.join(" ") === "rev-parse --short origin/main") {
+        return "def5678\n";
+      }
+      throw new Error(`unexpected git args: ${args.join(" ")}`);
+    },
+    readTextFile: async (path: string) => {
+      assertEquals(path, "/repo/signal-agent-bridge/deno.json");
+      return JSON.stringify({
+        imports: {
+          "@mariozechner/pi-coding-agent":
+            "npm:@mariozechner/pi-coding-agent@0.73.1",
+        },
+      });
+    },
+  });
+
+  assertEquals(event, {
+    event: "runtime_versions",
+    gitHead: "abc1234",
+    originMain: "def5678",
+    piPackage: "npm:@mariozechner/pi-coding-agent@0.73.1",
+    presagePath: "/repo/target/release/presage-cli",
+  });
+});
+
+Deno.test("buildRuntimeVersionsEvent tolerates unavailable metadata", async () => {
+  const event = await buildRuntimeVersionsEvent({
+    cwd: "/repo/signal-agent-bridge",
+    presagePath: "/repo/target/release/presage-cli",
+    runGit: async () => {
+      throw new Error("not a git repo");
+    },
+    readTextFile: async () => "{}",
+  });
+
+  assertEquals(event, {
+    event: "runtime_versions",
+    gitHead: null,
+    originMain: null,
+    piPackage: null,
+    presagePath: "/repo/target/release/presage-cli",
+  });
 });
 
 Deno.test("buildSignalSendEndEvent records success without payload content", () => {
@@ -168,7 +219,8 @@ Deno.test("summarizeSendResponse keeps rejection diagnostics compact", () => {
   assertEquals(
     summarizeSendResponse({
       ok: false,
-      details: "initial sync incomplete; run wait_for_one_message until queue is ready",
+      details:
+        "initial sync incomplete; run wait_for_one_message until queue is ready",
       outbound_valid: false,
       inbound_valid: true,
       send_paused: false,
@@ -176,7 +228,8 @@ Deno.test("summarizeSendResponse keeps rejection diagnostics compact", () => {
     {
       ok: false,
       command: undefined,
-      details: "initial sync incomplete; run wait_for_one_message until queue is ready",
+      details:
+        "initial sync incomplete; run wait_for_one_message until queue is ready",
       outboundValid: false,
       inboundValid: true,
       sendPaused: false,
@@ -327,17 +380,17 @@ Deno.test("syncBridgePiAgentConfig symlinks global config entries and preserves 
   const bridgeDir = await Deno.makeTempDir();
 
   const authPath = join(globalDir, "auth.json");
-  await Deno.writeTextFile(authPath, "{\"token\":\"abc\"}\n");
+  await Deno.writeTextFile(authPath, '{"token":"abc"}\n');
 
   const gitDir = join(globalDir, "git");
   await Deno.mkdir(gitDir, { recursive: true });
   await Deno.writeTextFile(join(gitDir, "package.json"), "{}\n");
 
   const globalSettingsPath = join(globalDir, "settings.json");
-  await Deno.writeTextFile(globalSettingsPath, "{\"global\":true}\n");
+  await Deno.writeTextFile(globalSettingsPath, '{"global":true}\n');
 
   const bridgeSettingsPath = join(bridgeDir, "settings.json");
-  await Deno.writeTextFile(bridgeSettingsPath, "{\"local\":true}\n");
+  await Deno.writeTextFile(bridgeSettingsPath, '{"local":true}\n');
 
   await syncBridgePiAgentConfig(globalDir, bridgeDir);
 
@@ -358,14 +411,14 @@ Deno.test("syncBridgePiAgentConfig symlinks global config entries and preserves 
   assertEquals(gitTarget, resolve(join(globalDir, "git")));
 
   const preservedSettings = await Deno.readTextFile(bridgeSettingsPath);
-  assertEquals(preservedSettings, "{\"local\":true}\n");
+  assertEquals(preservedSettings, '{"local":true}\n');
 });
 
 Deno.test("syncBridgePiAgentConfig removes stale bridge-local entries", async () => {
   const globalDir = await Deno.makeTempDir();
   const bridgeDir = await Deno.makeTempDir();
 
-  await Deno.writeTextFile(join(globalDir, "auth.json"), "{\"token\":\"abc\"}\n");
+  await Deno.writeTextFile(join(globalDir, "auth.json"), '{"token":"abc"}\n');
   await Deno.writeTextFile(join(bridgeDir, "stale.txt"), "stale\n");
 
   await syncBridgePiAgentConfig(globalDir, bridgeDir);
@@ -421,7 +474,7 @@ Deno.test("rewriteSessionModelFallback rewrites saved model_change to fallback m
   );
   assertEquals(updated.includes('"modelId":"gpt-5.4"'), true);
   assertEquals(updated.includes('"model":"gpt-5.4"'), true);
-  assertEquals(updated.includes('gpt-5.3-codex-spark'), false);
+  assertEquals(updated.includes("gpt-5.3-codex-spark"), false);
 });
 
 Deno.test("bridgeErrorSignalMessage does not forward sync errors to Signal", () => {
