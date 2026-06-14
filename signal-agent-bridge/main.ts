@@ -52,6 +52,7 @@ type InteractiveResponse = {
   send_paused?: boolean;
   details?: string | null;
   message?: InteractiveIncomingMessage | null;
+  sent_timestamp?: number;
 };
 
 type RpcCommand =
@@ -730,6 +731,7 @@ export function summarizeSendResponse(response: InteractiveResponse): {
   outboundValid?: boolean;
   inboundValid?: boolean;
   sendPaused?: boolean;
+  sentTimestamp?: number;
 } {
   return {
     ok: Boolean(response.ok),
@@ -738,6 +740,7 @@ export function summarizeSendResponse(response: InteractiveResponse): {
     outboundValid: response.outbound_valid,
     inboundValid: response.inbound_valid,
     sendPaused: response.send_paused,
+    sentTimestamp: response.sent_timestamp,
   };
 }
 
@@ -752,12 +755,12 @@ export function buildPromptStartLogEvent(text: string): {
 }
 
 export function buildSignalSendEndEvent(response: InteractiveResponse): {
-  event: "signal_send_end";
+  event: "signal_send_accepted";
   ok: boolean;
   response: ReturnType<typeof summarizeSendResponse>;
 } {
   return {
-    event: "signal_send_end",
+    event: "signal_send_accepted",
     ok: Boolean(response.ok),
     response: summarizeSendResponse(response),
   };

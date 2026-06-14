@@ -341,6 +341,42 @@ struct InteractiveResponse<'a> {
     sent_timestamp: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InteractiveState {
+    initial_sync_complete: bool,
+    outbound_valid: bool,
+    inbound_valid: bool,
+    send_paused: bool,
+}
+
+impl InteractiveState {
+    fn new() -> Self {
+        Self {
+            initial_sync_complete: false,
+            outbound_valid: false,
+            inbound_valid: true,
+            send_paused: false,
+        }
+    }
+}
+
+fn outbound_block_reason(state: &InteractiveState) -> Option<&'static str> {
+    if !state.initial_sync_complete {
+        return Some("initial sync incomplete; run wait_for_one_message until queue is ready");
+    }
+    if state.send_paused {
+        return Some("send is paused; run wait_for_one_message first");
+    }
+    None
+}
+
+fn apply_queue_empty(state: &mut InteractiveState) {
+    state.initial_sync_complete = true;
+    state.outbound_valid = true;
+    state.inbound_valid = true;
+    state.send_paused = false;
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum InteractiveIncomingKind {
@@ -530,9 +566,7 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
     let stdin = io::stdin();
     let mut lines = BufReader::new(stdin).lines();
 
-    let mut outbound_valid = true;
-    let mut inbound_valid = true;
-    let mut send_paused = false;
+    let mut state = InteractiveState::new();
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -545,9 +579,9 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                 emit_json(json!(InteractiveResponse {
                     ok: false,
                     command: "invalid",
-                    outbound_valid,
-                    inbound_valid,
-                    send_paused,
+                    outbound_valid: state.outbound_valid,
+                    inbound_valid: state.inbound_valid,
+                    send_paused: state.send_paused,
                     details: Some(format!("invalid JSON command: {error}")),
                     message: None,
                     sent_timestamp: None,
@@ -562,14 +596,14 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                 message,
                 attachment_filepaths,
             } => {
-                if send_paused {
+                if let Some(reason) = outbound_block_reason(&state) {
                     emit_json(json!(InteractiveResponse {
                         ok: false,
                         command: "send",
-                        outbound_valid,
-                        inbound_valid,
-                        send_paused,
-                        details: Some("send is paused; run wait_for_one_message first".to_string()),
+                        outbound_valid: state.outbound_valid,
+                        inbound_valid: state.inbound_valid,
+                        send_paused: state.send_paused,
+                        details: Some(reason.to_string()),
                         message: None,
                         sent_timestamp: None,
                     }));
@@ -582,9 +616,9 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                         emit_json(json!(InteractiveResponse {
                             ok: false,
                             command: "send",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: Some(error.to_string()),
                             message: None,
                             sent_timestamp: None,
@@ -604,9 +638,9 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                         emit_json(json!(InteractiveResponse {
                             ok: false,
                             command: "send",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: Some(format!("attachment upload failed: {error}")),
                             message: None,
                             sent_timestamp: None,
@@ -627,27 +661,27 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                     .await
                 {
                     Ok(()) => {
-                        outbound_valid = true;
+                        state.outbound_valid = true;
                         emit_json(json!(InteractiveResponse {
                             ok: true,
                             command: "send",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: None,
                             message: None,
                             sent_timestamp: Some(timestamp),
                         }));
                     }
                     Err(error) => {
-                        outbound_valid = false;
-                        send_paused = true;
+                        state.outbound_valid = false;
+                        state.send_paused = true;
                         emit_json(json!(InteractiveResponse {
                             ok: false,
                             command: "send",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: Some(format!(
                                 "send failed; wait_for_one_message required: {error}"
                             )),
@@ -662,14 +696,14 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                 target_sent_timestamp,
                 message,
             } => {
-                if send_paused {
+                if let Some(reason) = outbound_block_reason(&state) {
                     emit_json(json!(InteractiveResponse {
                         ok: false,
                         command: "edit",
-                        outbound_valid,
-                        inbound_valid,
-                        send_paused,
-                        details: Some("send is paused; run wait_for_one_message first".to_string()),
+                        outbound_valid: state.outbound_valid,
+                        inbound_valid: state.inbound_valid,
+                        send_paused: state.send_paused,
+                        details: Some(reason.to_string()),
                         message: None,
                         sent_timestamp: None,
                     }));
@@ -682,9 +716,9 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                         emit_json(json!(InteractiveResponse {
                             ok: false,
                             command: "edit",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: Some(error.to_string()),
                             message: None,
                             sent_timestamp: None,
@@ -714,27 +748,27 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                     .await
                 {
                     Ok(()) => {
-                        outbound_valid = true;
+                        state.outbound_valid = true;
                         emit_json(json!(InteractiveResponse {
                             ok: true,
                             command: "edit",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: None,
                             message: None,
                             sent_timestamp: Some(timestamp),
                         }));
                     }
                     Err(error) => {
-                        outbound_valid = false;
-                        send_paused = true;
+                        state.outbound_valid = false;
+                        state.send_paused = true;
                         emit_json(json!(InteractiveResponse {
                             ok: false,
                             command: "edit",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: Some(format!(
                                 "edit failed; wait_for_one_message required: {error}"
                             )),
@@ -748,14 +782,14 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                 recipient_service_id,
                 target_sent_timestamp,
             } => {
-                if send_paused {
+                if let Some(reason) = outbound_block_reason(&state) {
                     emit_json(json!(InteractiveResponse {
                         ok: false,
                         command: "delete",
-                        outbound_valid,
-                        inbound_valid,
-                        send_paused,
-                        details: Some("send is paused; run wait_for_one_message first".to_string()),
+                        outbound_valid: state.outbound_valid,
+                        inbound_valid: state.inbound_valid,
+                        send_paused: state.send_paused,
+                        details: Some(reason.to_string()),
                         message: None,
                         sent_timestamp: None,
                     }));
@@ -768,9 +802,9 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                         emit_json(json!(InteractiveResponse {
                             ok: false,
                             command: "delete",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: Some(error.to_string()),
                             message: None,
                             sent_timestamp: None,
@@ -797,27 +831,27 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                     .await
                 {
                     Ok(()) => {
-                        outbound_valid = true;
+                        state.outbound_valid = true;
                         emit_json(json!(InteractiveResponse {
                             ok: true,
                             command: "delete",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: None,
                             message: None,
                             sent_timestamp: Some(timestamp),
                         }));
                     }
                     Err(error) => {
-                        outbound_valid = false;
-                        send_paused = true;
+                        state.outbound_valid = false;
+                        state.send_paused = true;
                         emit_json(json!(InteractiveResponse {
                             ok: false,
                             command: "delete",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: Some(format!(
                                 "delete failed; wait_for_one_message required: {error}"
                             )),
@@ -830,22 +864,28 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
             InteractiveCommand::WaitForOneMessage => {
                 let mut content: Option<Content> = None;
                 while let Some(item) = messages.next().await {
-                    if let Received::Content(next) = item {
-                        content = Some(*next);
-                        break;
+                    match item {
+                        Received::QueueEmpty => {
+                            apply_queue_empty(&mut state);
+                        }
+                        Received::Content(next) => {
+                            content = Some(*next);
+                            break;
+                        }
+                        Received::Contacts => continue,
                     }
                 }
 
                 match content {
                     Some(content) => {
-                        inbound_valid = true;
-                        send_paused = false;
+                        state.inbound_valid = true;
+                        state.send_paused = false;
                         emit_json(json!(InteractiveResponse {
                             ok: true,
                             command: "wait_for_one_message",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: None,
                             message: Some(
                                 parse_interactive_incoming_message(
@@ -859,13 +899,13 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                         }));
                     }
                     None => {
-                        inbound_valid = false;
+                        state.inbound_valid = false;
                         emit_json(json!(InteractiveResponse {
                             ok: false,
                             command: "wait_for_one_message",
-                            outbound_valid,
-                            inbound_valid,
-                            send_paused,
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
                             details: Some("message stream ended unexpectedly".to_string()),
                             message: None,
                             sent_timestamp: None,
@@ -1834,7 +1874,10 @@ fn parse_base64_profile_key(s: &str) -> anyhow::Result<ProfileKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{contact_json, ensure_parent_dir_exists, render_output, Args};
+    use super::{
+        apply_queue_empty, contact_json, ensure_parent_dir_exists, outbound_block_reason,
+        render_output, Args, InteractiveState,
+    };
     use clap::Parser;
     use tempfile::tempdir;
 
@@ -1873,5 +1916,40 @@ mod tests {
         assert_eq!(contact["kind"], "contact");
         assert_eq!(contact["name"], "Taras Glek");
         assert_eq!(contact["uuid"], "0646f766-ba7e-4241-a566-7a97fe67571e");
+    }
+
+    #[test]
+    fn interactive_state_starts_with_outbound_blocked_until_initial_sync() {
+        let state = InteractiveState::new();
+        assert_eq!(state.initial_sync_complete, false);
+        assert_eq!(state.outbound_valid, false);
+        assert_eq!(state.inbound_valid, true);
+        assert_eq!(state.send_paused, false);
+        assert_eq!(
+            outbound_block_reason(&state),
+            Some("initial sync incomplete; run wait_for_one_message until queue is ready")
+        );
+    }
+
+    #[test]
+    fn apply_queue_empty_marks_initial_sync_complete_and_unblocks_outbound() {
+        let mut state = InteractiveState::new();
+        apply_queue_empty(&mut state);
+        assert_eq!(state.initial_sync_complete, true);
+        assert_eq!(state.outbound_valid, true);
+        assert_eq!(state.inbound_valid, true);
+        assert_eq!(state.send_paused, false);
+        assert_eq!(outbound_block_reason(&state), None);
+    }
+
+    #[test]
+    fn outbound_block_reason_prefers_pause_after_initial_sync_is_complete() {
+        let mut state = InteractiveState::new();
+        apply_queue_empty(&mut state);
+        state.send_paused = true;
+        assert_eq!(
+            outbound_block_reason(&state),
+            Some("send is paused; run wait_for_one_message first")
+        );
     }
 }

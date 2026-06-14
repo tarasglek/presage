@@ -93,7 +93,7 @@ Deno.test("buildSignalSendEndEvent records success without payload content", () 
   assertEquals(
     buildSignalSendEndEvent({ ok: true }),
     {
-      event: "signal_send_end",
+      event: "signal_send_accepted",
       ok: true,
       response: {
         ok: true,
@@ -102,6 +102,7 @@ Deno.test("buildSignalSendEndEvent records success without payload content", () 
         outboundValid: undefined,
         inboundValid: undefined,
         sendPaused: undefined,
+        sentTimestamp: undefined,
       },
     },
   );
@@ -117,6 +118,69 @@ Deno.test("summarizeSendResponse returns compact failure fields", () => {
       outboundValid: undefined,
       inboundValid: undefined,
       sendPaused: undefined,
+      sentTimestamp: undefined,
+    },
+  );
+});
+
+Deno.test("summarizeSendResponse includes sent timestamp when present", () => {
+  assertEquals(
+    summarizeSendResponse({
+      ok: true,
+      command: "send",
+      outbound_valid: true,
+      inbound_valid: true,
+      send_paused: false,
+      sent_timestamp: 123,
+    } as never),
+    {
+      ok: true,
+      command: "send",
+      details: null,
+      outboundValid: true,
+      inboundValid: true,
+      sendPaused: false,
+      sentTimestamp: 123,
+    },
+  );
+});
+
+Deno.test("buildSignalSendEndEvent reports accepted_by_presage semantics", () => {
+  assertEquals(
+    buildSignalSendEndEvent({ ok: true, sent_timestamp: 123 } as never),
+    {
+      event: "signal_send_accepted",
+      ok: true,
+      response: {
+        ok: true,
+        command: undefined,
+        details: null,
+        outboundValid: undefined,
+        inboundValid: undefined,
+        sendPaused: undefined,
+        sentTimestamp: 123,
+      },
+    },
+  );
+});
+
+Deno.test("summarizeSendResponse keeps rejection diagnostics compact", () => {
+  assertEquals(
+    summarizeSendResponse({
+      ok: false,
+      details: "initial sync incomplete; run wait_for_one_message until queue is ready",
+      outbound_valid: false,
+      inbound_valid: true,
+      send_paused: false,
+    } as never),
+    {
+      ok: false,
+      command: undefined,
+      details: "initial sync incomplete; run wait_for_one_message until queue is ready",
+      outboundValid: false,
+      inboundValid: true,
+      sendPaused: false,
+      sentTimestamp: undefined,
     },
   );
 });
