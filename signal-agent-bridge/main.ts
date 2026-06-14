@@ -114,6 +114,51 @@ const logger = {
   error: (m: string, meta?: Record<string, unknown>) => log("error", m, meta),
 };
 
+function logOperatorEvent(
+  level: LogLevel,
+  event: string,
+  meta?: Record<string, unknown>,
+): void {
+  logger[level](event, meta);
+}
+
+export function traceLoggingEnabled(
+  env: Record<string, string | undefined>,
+): boolean {
+  return env.SIGNAL_AGENT_TRACE_LOG === "1";
+}
+
+export function traceLogPath(
+  attachmentDir: string,
+  enabled: boolean,
+): string | null {
+  if (!enabled) return null;
+  return resolve(dirname(resolve(attachmentDir)), "logs", "trace.log");
+}
+
+let activeTraceLogPath: string | null = null;
+let traceWriteQueue = Promise.resolve();
+
+async function configureTraceLogging(path: string | null): Promise<void> {
+  activeTraceLogPath = path;
+  if (!path) return;
+  await Deno.mkdir(dirname(path), { recursive: true });
+}
+
+function writeTraceRecord(source: string, line: string): void {
+  if (!activeTraceLogPath) return;
+  const record = JSON.stringify({
+    ts: new Date().toISOString(),
+    source,
+    line,
+  }) + "\n";
+  traceWriteQueue = traceWriteQueue
+    .then(() => Deno.writeTextFile(activeTraceLogPath!, record, { append: true, create: true }))
+    .catch((error) => {
+      logger.warn("trace_write_error", { error: summarizeErrorForLog(error) });
+    });
+}
+
 function parseLogLevel(value: string | undefined): LogLevel {
   if (!value) return "info";
   if (
@@ -451,7 +496,9 @@ class PresageInteractiveClient {
   constructor(private presagePath: string) {}
 
   async start(): Promise<void> {
-    logger.info("Starting presage interactive client");
+    logOperatorEvent("info", "presage_client_start", {
+      presagePath: this.presagePath,
+    });
     const child = new Deno.Command(this.presagePath, {
       args: ["interactive"],
       stdin: "piped",
@@ -511,19 +558,24 @@ class PresageInteractiveClient {
   }
 
   private handleStdoutLine(line: string): void {
-    logger.debug("presage interactive raw", { line });
+    writeTraceRecord("presage_interactive_raw", line);
     let parsed: InteractiveResponse;
     try {
       parsed = JSON.parse(line) as InteractiveResponse;
     } catch {
-      logger.warn("Failed to parse interactive response", { line });
+      logger.warn("presage_interactive_parse_error", {
+        line: summarizeLoggedText(line),
+      });
       return;
     }
 
     const next = this.pending.shift();
     if (!next) {
-      logger.warn("Unexpected interactive output without pending command", {
-        parsed,
+      logger.warn("presage_interactive_unexpected_output", {
+        command: parsed.command ?? null,
+        ok: parsed.ok ?? null,
+        details: summarizeLoggedText(parsed.details),
+        hasMessage: Boolean(parsed.message),
       });
       return;
     }
@@ -671,6 +723,46 @@ export function summarizeErrorForLog(error: unknown): {
   return { message: String(error) };
 }
 
+export function summarizeSendResponse(response: InteractiveResponse): {
+  ok: boolean;
+  command?: string;
+  details?: string | null;
+  outboundValid?: boolean;
+  inboundValid?: boolean;
+  sendPaused?: boolean;
+} {
+  return {
+    ok: Boolean(response.ok),
+    command: response.command,
+    details: response.details ?? null,
+    outboundValid: response.outbound_valid,
+    inboundValid: response.inbound_valid,
+    sendPaused: response.send_paused,
+  };
+}
+
+export function buildPromptStartLogEvent(text: string): {
+  event: "prompt_start";
+  text: { present: boolean; chars: number; lines: number };
+} {
+  return {
+    event: "prompt_start",
+    text: summarizeLoggedText(text),
+  };
+}
+
+export function buildSignalSendEndEvent(response: InteractiveResponse): {
+  event: "signal_send_end";
+  ok: boolean;
+  response: ReturnType<typeof summarizeSendResponse>;
+} {
+  return {
+    event: "signal_send_end",
+    ok: Boolean(response.ok),
+    response: summarizeSendResponse(response),
+  };
+}
+
 async function listOutboxFiles(attachmentDir: string): Promise<string[]> {
   const files: string[] = [];
   try {
@@ -723,9 +815,26 @@ async function sendSignal(
   message: string,
   attachmentFilepaths: string[] = [],
 ): Promise<void> {
-  const response = await client.send(args.uuid, formatSignalPayload(message), attachmentFilepaths);
+  logOperatorEvent("info", "signal_send_start", {
+    message: summarizeLoggedText(message),
+    attachmentCount: attachmentFilepaths.length,
+  });
+  const response = await client.send(
+    args.uuid,
+    formatSignalPayload(message),
+    attachmentFilepaths,
+  );
+  const sendEndEvent = buildSignalSendEndEvent(response);
+  logger.info(sendEndEvent.event, {
+    ok: sendEndEvent.ok,
+    response: sendEndEvent.response,
+    message: summarizeLoggedText(message),
+    attachmentCount: attachmentFilepaths.length,
+  });
   if (!response.ok) {
-    logger.warn("Failed sending signal message", { response });
+    logger.warn("signal_send_failure", {
+      response: summarizeSendResponse(response),
+    });
   }
 
   await drainAttachmentOutbox(client, args);
@@ -887,7 +996,10 @@ class RpcClient {
     (async () => {
       const status = await child.status;
       if (status.code !== 0) {
-        logger.error(`pi rpc process exited with non-zero code`, { code: status.code });
+        logger.error("bridge_error", {
+          source: "pi_rpc_process_exit",
+          code: status.code,
+        });
       }
       const err = new Error(`pi rpc process exited with code ${status.code}`);
       for (const { reject } of this.pending.values()) reject(err);
@@ -939,12 +1051,14 @@ class RpcClient {
   }
 
   private handleStdoutLine(line: string): void {
-    logger.debug(`pi rpc raw ${line}`);
+    writeTraceRecord("pi_rpc_raw", line);
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
-      logger.warn("Failed to parse pi rpc line", { line });
+      logger.warn("pi_rpc_parse_error", {
+        line: summarizeLoggedText(line),
+      });
       return;
     }
 
@@ -1023,6 +1137,14 @@ class AgentRuntime {
     if (piError) this.lastPiEventError = piError;
     if (event.type === "agent_end") {
       this.isStreaming = false;
+      if (this.lastPiEventError) {
+        logger.warn("pi_agent_end_error", {
+          error: this.lastPiEventError,
+        });
+      }
+      logOperatorEvent("info", "prompt_agent_end", {
+        hadError: Boolean(this.lastPiEventError),
+      });
       this.awaitAgentEnd?.resolve();
       this.awaitAgentEnd = undefined;
       this.toolTraces.clear();
@@ -1048,13 +1170,19 @@ class AgentRuntime {
     if (!this.onWorkLine) return;
 
     let line: string | null = null;
+    let toolName: string | null = null;
     if (event.type === "tool_execution_end") {
       const trace = event.toolCallId ? this.toolTraces.get(event.toolCallId) : undefined;
+      toolName = event.toolName ?? trace?.toolName ?? null;
       line = summarizeToolResultForUser(event, trace);
       if (event.toolCallId) this.toolTraces.delete(event.toolCallId);
     }
 
     if (!line) return;
+    logger.info("tool_result_forwarded", {
+      toolName,
+      summary: summarizeLoggedText(line),
+    });
     this.queue = this.queue.then(() => this.onWorkLine!(line));
   }
 
@@ -1084,6 +1212,13 @@ class AgentRuntime {
   ): Promise<string> {
     this.onWorkLine = onWorkEvent;
     this.queue = Promise.resolve();
+    const promptStartedAt = Date.now();
+    const promptStartEvent = buildPromptStartLogEvent(text);
+    logger.info(promptStartEvent.event, {
+      text: promptStartEvent.text,
+      hasRetriedFallback,
+      hasWorkEventHandler: Boolean(onWorkEvent),
+    });
 
     const endPromise = new Promise<void>((resolve, reject) => {
       this.awaitAgentEnd = { resolve, reject };
@@ -1093,6 +1228,9 @@ class AgentRuntime {
       await this.rpc.send({ type: "prompt", message: text });
       await endPromise;
       await this.queue;
+      logger.info("prompt_work_queue_drained", {
+        elapsedMs: Date.now() - promptStartedAt,
+      });
     } finally {
       this.onWorkLine = undefined;
       this.awaitAgentEnd = undefined;
@@ -1117,6 +1255,10 @@ class AgentRuntime {
 
     const last = await this.rpc.send({ type: "get_last_assistant_text" });
     const textOut = typeof last.data?.text === "string" ? last.data.text : null;
+    logger.info("prompt_end", {
+      elapsedMs: Date.now() - promptStartedAt,
+      reply: summarizeLoggedText(textOut),
+    });
     return textOut ?? "(no assistant text)";
   }
 
@@ -1278,12 +1420,14 @@ async function handleCommand(
 
   const action = chooseMessageAction(text, runtime.getStreaming());
   if (action === "steer") {
-    logger.info("Handling steer (busy)", { preview: text.slice(0, 80) });
+    logger.info("steer_forwarded", {
+      text: summarizeLoggedText(text),
+      busy: true,
+    });
     await runtime.steer(text);
     return;
   }
 
-  logger.info("Handling prompt", { preview: text.slice(0, 80) });
   const reply = await runtime.prompt(text, async (workLine) => {
     await sendSignal(signal, args, workLine);
   });
@@ -1298,13 +1442,19 @@ async function main() {
   const args = parseArgs(Deno.args);
   await Deno.mkdir(args.attachmentDir, { recursive: true });
 
-  logger.info("Starting signal bridge", {
+  const traceEnabled = traceLoggingEnabled(Deno.env.toObject());
+  const tracePath = traceLogPath(args.attachmentDir, traceEnabled);
+  await configureTraceLogging(tracePath);
+
+  logger.info("bridge_start", {
     uuid: args.uuid,
     presage: args.presage,
     cwd: args.cwd,
     pollMs: args.pollMs,
     skillPaths: args.skillPaths,
     attachmentDir: args.attachmentDir,
+    traceEnabled,
+    tracePath,
   });
 
   const runtime = new AgentRuntime(
@@ -1321,6 +1471,10 @@ async function main() {
     try {
       const response = await signal.waitForOneMessage();
       if (!response.ok) {
+        logger.warn("presage_client_restart", {
+          reason: "wait_for_one_message_not_ok",
+          response: summarizeSendResponse(response),
+        });
         await signal.stop();
         signal = new PresageInteractiveClient(args.presage);
         await signal.start();
@@ -1334,9 +1488,10 @@ async function main() {
         : detailsFromTarget(response.details, args.uuid);
 
       if (!isTarget) {
-        logger.debug("Ignoring non-target message", {
-          details: response.details,
-          incoming,
+        logger.debug("incoming_message_ignored", {
+          hasStructuredMessage: Boolean(incoming),
+          from: incoming?.from ?? null,
+          reason: "non_target",
         });
         continue;
       }
@@ -1354,20 +1509,28 @@ async function main() {
 
       const finalText = text ?? fallbackText;
       if (!finalText || classifyIncomingText(finalText) !== "message") {
+        logger.debug("incoming_message_ignored", {
+          hasStructuredMessage: Boolean(incoming),
+          from: incoming?.from ?? null,
+          reason: "non_message",
+          fallbackText: summarizeLoggedText(fallbackText),
+        });
         continue;
       }
 
-      const attachmentPaths = (incoming?.attachments ?? [])
-        .map((a) => a.file_path)
-        .filter((p): p is string => typeof p === "string" && p.length > 0);
-      logger.info("Accepted incoming message", {
-        textPreview: finalText.slice(0, 80),
-        attachmentPaths,
+      const attachmentCount = (incoming?.attachments ?? [])
+        .filter((a) => typeof a.file_path === "string" && a.file_path.length > 0)
+        .length;
+      logger.info("incoming_message_accepted", {
+        message: incoming ? summarizeIncomingForLog(incoming) : null,
+        fallbackText: summarizeLoggedText(fallbackText),
+        attachmentCount,
       });
       await handleCommand(finalText, runtime, signal, args);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      logger.error("Bridge loop error", { message });
+      logger.error("bridge_error", {
+        error: summarizeErrorForLog(error),
+      });
       const signalMessage = bridgeErrorSignalMessage(error);
       if (signalMessage) {
         await sendSignal(signal, args, signalMessage);

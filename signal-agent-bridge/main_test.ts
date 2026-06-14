@@ -16,6 +16,11 @@ import {
   summarizeErrorForLog,
   summarizeIncomingForLog,
   summarizeLoggedText,
+  summarizeSendResponse,
+  buildPromptStartLogEvent,
+  buildSignalSendEndEvent,
+  traceLoggingEnabled,
+  traceLogPath,
   syncBridgePiAgentConfig,
 } from "./main.ts";
 
@@ -59,6 +64,61 @@ Deno.test("summarizeErrorForLog returns message without stack dump by default", 
   const error = new Error("boom");
   assertEquals(summarizeErrorForLog(error).message, "boom");
   assertEquals("stack" in summarizeErrorForLog(error), false);
+});
+
+Deno.test("buildPromptStartLogEvent omits prompt text", () => {
+  assertEquals(buildPromptStartLogEvent("hello world"), {
+    event: "prompt_start",
+    text: { present: true, chars: 11, lines: 1 },
+  });
+});
+
+Deno.test("traceLoggingEnabled defaults to false", () => {
+  assertEquals(traceLoggingEnabled({}), false);
+});
+
+Deno.test("traceLoggingEnabled accepts explicit env flag", () => {
+  assertEquals(traceLoggingEnabled({ SIGNAL_AGENT_TRACE_LOG: "1" }), true);
+});
+
+Deno.test("traceLogPath returns null when trace logging disabled", () => {
+  assertEquals(traceLogPath("/tmp/attachments", false), null);
+});
+
+Deno.test("traceLogPath uses logs directory when trace logging enabled", () => {
+  assertEquals(traceLogPath("/repo/attachments", true), "/repo/logs/trace.log");
+});
+
+Deno.test("buildSignalSendEndEvent records success without payload content", () => {
+  assertEquals(
+    buildSignalSendEndEvent({ ok: true }),
+    {
+      event: "signal_send_end",
+      ok: true,
+      response: {
+        ok: true,
+        command: undefined,
+        details: null,
+        outboundValid: undefined,
+        inboundValid: undefined,
+        sendPaused: undefined,
+      },
+    },
+  );
+});
+
+Deno.test("summarizeSendResponse returns compact failure fields", () => {
+  assertEquals(
+    summarizeSendResponse({ ok: false, details: "send failed" } as never),
+    {
+      ok: false,
+      command: undefined,
+      details: "send failed",
+      outboundValid: undefined,
+      inboundValid: undefined,
+      sendPaused: undefined,
+    },
+  );
 });
 
 Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {

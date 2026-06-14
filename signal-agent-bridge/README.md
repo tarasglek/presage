@@ -18,7 +18,7 @@ The bridge is designed to run as a systemd user service.
 
 The bridge launches pi as a subprocess in RPC mode using the canonical Deno npm entrypoint.
 
-Pi config is isolated under `signal-agent-bridge/.pi/agent/` via `PI_CODING_AGENT_DIR`. On startup, the bridge bootstraps missing JSON config files from `~/.pi/agent/*.json` into the bridge-local config directory without overwriting existing bridge-local files.
+Pi config is isolated under `signal-agent-bridge/.pi/agent/` via `PI_CODING_AGENT_DIR`. On startup, the bridge mirrors the global `~/.pi/agent` config directory into the bridge-local `.pi/agent`, creating symlinks for all entries except `settings.json`, which stays local.
 
 It also exports `ATTACHMENT_DIR` to the pi process (default: `./attachment-outbox`) so skills can stage outgoing files for Signal delivery.
 
@@ -39,12 +39,18 @@ Default behavior:
 
 ## Logging
 
-At debug level, bridge logs:
+Default operator logging is journald-first and content-safe.
 
-- raw presage interactive JSON lines (`presage interactive`)
-- raw pi RPC JSON lines from pi stdout
+In normal mode:
+- journald shows compact operator events such as `incoming_message_accepted`, `prompt_start`, `prompt_agent_end`, `prompt_work_queue_drained`, `prompt_end`, `tool_result_forwarded`, `signal_send_start`, `signal_send_end`, and `bridge_error`
+- journald does not include raw user text, raw assistant text, raw tool output, raw Pi RPC lines, or raw Presage JSON lines
+- transcript content remains in `pi-sessions/*.jsonl`
 
-Raw JSON is logged to console only (not sent to Signal).
+Optional trace mode:
+- enable with `SIGNAL_AGENT_TRACE_LOG=1`
+- raw Presage and Pi RPC payload lines are written to `./logs/trace.log` relative to the bridge attachment-dir parent
+- journald remains compact even when trace mode is enabled
+- trace logs may contain sensitive content and should be used only for short-lived debugging
 
 ## Inbound message handling
 
