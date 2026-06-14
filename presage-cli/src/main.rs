@@ -28,8 +28,8 @@ use presage::model::contacts::Contact;
 use presage::model::groups::Group;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
-use presage::proto::receipt_message;
 use presage::proto::data_message::Delete;
+use presage::proto::receipt_message;
 use presage::proto::EditMessage;
 use presage::proto::ReceiptMessage;
 use presage::proto::SyncMessage;
@@ -429,9 +429,7 @@ async fn parse_interactive_incoming_message<S: Store>(
 
     match &content.body {
         ContentBody::DataMessage(DataMessage {
-            body,
-            attachments,
-            ..
+            body, attachments, ..
         }) => {
             let mut parsed_attachments = Vec::with_capacity(attachments.len());
             for (index, attachment_pointer) in attachments.iter().enumerate() {
@@ -445,14 +443,14 @@ async fn parse_interactive_incoming_message<S: Store>(
                 let file_path = match manager.get_attachment(attachment_pointer).await {
                     Ok(attachment_data) => {
                         let extension = mime_guess::get_mime_extensions_str(
-                            content_type.as_deref().unwrap_or("application/octet-stream"),
+                            content_type
+                                .as_deref()
+                                .unwrap_or("application/octet-stream"),
                         )
                         .and_then(|e| e.first())
                         .unwrap_or(&"bin");
                         let filename = file_name.clone().unwrap_or_else(|| {
-                            Local::now()
-                                .format("%Y-%m-%d-%H-%M-%s")
-                                .to_string()
+                            Local::now().format("%Y-%m-%d-%H-%M-%s").to_string()
                         });
                         let file_path = attachments_tmp_dir.join(format!(
                             "presage-interactive-{index}-{filename}.{extension}"
