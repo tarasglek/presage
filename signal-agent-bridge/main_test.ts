@@ -1,6 +1,8 @@
-import { assertEquals, assertExists } from "@std/assert";
+import { assertEquals, assertExists, assertRejects } from "@std/assert";
+import { dirname, join, resolve } from "node:path";
 import {
   bridgeErrorSignalMessage,
+  formatSignalPayload,
   chooseMessageAction,
   classifyIncomingText,
   fallbackModelForPiError,
@@ -11,7 +13,53 @@ import {
   planMissingPiAgentConfigCopies,
   rewriteSessionModelFallback,
   shouldTranscribeSignalVoiceNote,
+  summarizeErrorForLog,
+  summarizeIncomingForLog,
+  summarizeLoggedText,
+  syncBridgePiAgentConfig,
 } from "./main.ts";
+
+Deno.test("formatSignalPayload preserves long final replies", () => {
+  const longMessage = "x".repeat(5000);
+  assertEquals(formatSignalPayload(longMessage), longMessage);
+});
+
+Deno.test("summarizeLoggedText returns length metadata without content", () => {
+  assertEquals(summarizeLoggedText("secret hello"), {
+    present: true,
+    chars: 12,
+    lines: 1,
+  });
+});
+
+Deno.test("summarizeIncomingForLog omits message text and keeps attachment counts", () => {
+  assertEquals(
+    summarizeIncomingForLog({
+      from: "ACI:abc",
+      kind: "text",
+      text: "hello world",
+      attachment_count: 2,
+      has_audio_attachment: false,
+      attachments: [
+        { file_path: "/tmp/a", is_audio: false },
+        { file_path: "/tmp/b", is_audio: false },
+      ],
+    }),
+    {
+      from: "ACI:abc",
+      kind: "text",
+      text: { present: true, chars: 11, lines: 1 },
+      attachmentCount: 2,
+      hasAudioAttachment: false,
+    },
+  );
+});
+
+Deno.test("summarizeErrorForLog returns message without stack dump by default", () => {
+  const error = new Error("boom");
+  assertEquals(summarizeErrorForLog(error).message, "boom");
+  assertEquals("stack" in summarizeErrorForLog(error), false);
+});
 
 Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
   assertEquals(classifyIncomingText("is typing..."), "ignore");
@@ -148,6 +196,60 @@ Deno.test("planMissingPiAgentConfigCopies copies only missing json files", () =>
     ),
     ["auth.json"],
   );
+});
+
+Deno.test("syncBridgePiAgentConfig symlinks global config entries and preserves local settings.json", async () => {
+  const globalDir = await Deno.makeTempDir();
+  const bridgeDir = await Deno.makeTempDir();
+
+  const authPath = join(globalDir, "auth.json");
+  await Deno.writeTextFile(authPath, "{\"token\":\"abc\"}\n");
+
+  const gitDir = join(globalDir, "git");
+  await Deno.mkdir(gitDir, { recursive: true });
+  await Deno.writeTextFile(join(gitDir, "package.json"), "{}\n");
+
+  const globalSettingsPath = join(globalDir, "settings.json");
+  await Deno.writeTextFile(globalSettingsPath, "{\"global\":true}\n");
+
+  const bridgeSettingsPath = join(bridgeDir, "settings.json");
+  await Deno.writeTextFile(bridgeSettingsPath, "{\"local\":true}\n");
+
+  await syncBridgePiAgentConfig(globalDir, bridgeDir);
+
+  const authInfo = await Deno.lstat(join(bridgeDir, "auth.json"));
+  assertEquals(authInfo.isSymlink, true);
+  const actualAuthTarget = resolve(
+    dirname(join(bridgeDir, "auth.json")),
+    await Deno.readLink(join(bridgeDir, "auth.json")),
+  );
+  assertEquals(actualAuthTarget, resolve(join(globalDir, "auth.json")));
+
+  const gitInfo = await Deno.lstat(join(bridgeDir, "git"));
+  assertEquals(gitInfo.isSymlink, true);
+  const gitTarget = resolve(
+    dirname(join(bridgeDir, "git")),
+    await Deno.readLink(join(bridgeDir, "git")),
+  );
+  assertEquals(gitTarget, resolve(join(globalDir, "git")));
+
+  const preservedSettings = await Deno.readTextFile(bridgeSettingsPath);
+  assertEquals(preservedSettings, "{\"local\":true}\n");
+});
+
+Deno.test("syncBridgePiAgentConfig removes stale bridge-local entries", async () => {
+  const globalDir = await Deno.makeTempDir();
+  const bridgeDir = await Deno.makeTempDir();
+
+  await Deno.writeTextFile(join(globalDir, "auth.json"), "{\"token\":\"abc\"}\n");
+  await Deno.writeTextFile(join(bridgeDir, "stale.txt"), "stale\n");
+
+  await syncBridgePiAgentConfig(globalDir, bridgeDir);
+
+  await assertExists(join(bridgeDir, "auth.json"));
+  await assertRejects(async () => {
+    await Deno.lstat(join(bridgeDir, "stale.txt"));
+  });
 });
 
 Deno.test("piEventErrorSignalMessage extracts model error detail for Signal", () => {

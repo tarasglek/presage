@@ -1,4 +1,4 @@
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { stringify as toYaml } from "@std/yaml";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
@@ -213,6 +213,149 @@ function getBridgePiAgentDir(cwd: string): string {
   return resolve(cwd, ".pi/agent");
 }
 
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+async function removePathIfExists(path: string): Promise<void> {
+  try {
+    const info = await Deno.lstat(path);
+    if (info.isSymlink) {
+      await Deno.remove(path);
+      return;
+    }
+    if (info.isDirectory) {
+      await Deno.remove(path, { recursive: true });
+      return;
+    }
+    await Deno.remove(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return;
+    throw error;
+  }
+}
+
+async function isSymlinkTo(path: string, target: string): Promise<boolean> {
+  try {
+    const info = await Deno.lstat(path);
+    if (!info.isSymlink) return false;
+    const linkTarget = await Deno.readLink(path);
+    const resolvedTarget = resolve(dirname(path), linkTarget);
+    return resolve(target) === resolvedTarget;
+  } catch {
+    return false;
+  }
+}
+
+async function getEntryIsDirectory(path: string): Promise<boolean> {
+  try {
+    return (await Deno.stat(path)).isDirectory;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      return false;
+    }
+    const info = await Deno.lstat(path);
+    return info.isDirectory;
+  }
+}
+
+async function createSymlink(target: string, path: string, isDir: boolean): Promise<void> {
+  const type = Deno.build.os === "windows"
+    ? isDir
+      ? "junction"
+      : "file"
+    : isDir
+    ? "dir"
+    : "file";
+  await Deno.symlink(target, path, { type });
+}
+
+async function ensureBridgeLocalSettingsJson(
+  globalPath: string,
+  bridgePath: string,
+): Promise<void> {
+  const globalExists = await pathExists(globalPath);
+  const bridgeExists = await pathExists(bridgePath);
+
+  if (!bridgeExists) {
+    if (globalExists) {
+      await Deno.copyFile(globalPath, bridgePath);
+    }
+    return;
+  }
+
+  const bridgeInfo = await Deno.lstat(bridgePath);
+  if (!bridgeInfo.isSymlink) return;
+
+  await removePathIfExists(bridgePath);
+  if (globalExists) {
+    await Deno.copyFile(globalPath, bridgePath);
+  } else {
+    await Deno.writeTextFile(bridgePath, "{}\n");
+  }
+}
+
+export async function syncBridgePiAgentConfig(
+  globalAgentDir: string,
+  bridgePiAgentDir: string,
+): Promise<void> {
+  const globalEntries: Array<{ name: string; isDirectory: boolean }> = [];
+  for await (const entry of Deno.readDir(globalAgentDir)) {
+    const globalPath = join(globalAgentDir, entry.name);
+    const isDirectory = await getEntryIsDirectory(globalPath);
+    globalEntries.push({ name: entry.name, isDirectory });
+  }
+
+  const globalNames = new Set(globalEntries.map((entry) => entry.name));
+  const existingTargetNames = new Set<string>();
+
+  for await (const entry of Deno.readDir(bridgePiAgentDir)) {
+    existingTargetNames.add(entry.name);
+  }
+
+  for (const name of existingTargetNames) {
+    if (globalNames.has(name)) continue;
+    if (name === "settings.json") continue;
+    const path = join(bridgePiAgentDir, name);
+    await removePathIfExists(path);
+    logger.info("Removed stale bridge-local Pi config entry", {
+      name,
+      path,
+    });
+  }
+
+  for (const { name, isDirectory } of globalEntries) {
+    const globalPath = join(globalAgentDir, name);
+    const bridgePath = join(bridgePiAgentDir, name);
+
+    if (name === "settings.json") {
+      await ensureBridgeLocalSettingsJson(globalPath, bridgePath);
+      continue;
+    }
+
+    const bridgeExists = await pathExists(bridgePath);
+    if (bridgeExists && (await isSymlinkTo(bridgePath, globalPath))) {
+      continue;
+    }
+
+    if (bridgeExists) {
+      await removePathIfExists(bridgePath);
+    }
+
+    await createSymlink(globalPath, bridgePath, isDirectory);
+    logger.info("Symlinked bridge-local Pi config entry", {
+      from: globalPath,
+      to: bridgePath,
+    });
+  }
+}
+
 async function ensureBridgePiAgentConfig(cwd: string): Promise<string> {
   const globalAgentDir = getGlobalPiAgentDir();
   const bridgePiAgentDir = getBridgePiAgentDir(cwd);
@@ -223,44 +366,13 @@ async function ensureBridgePiAgentConfig(cwd: string): Promise<string> {
     globalAgentDir,
   });
 
-  let sourceEntries: string[] = [];
   try {
-    sourceEntries = [];
-    for await (const entry of Deno.readDir(globalAgentDir)) {
-      if (!entry.isFile) continue;
-      sourceEntries.push(entry.name);
-    }
+    await syncBridgePiAgentConfig(globalAgentDir, bridgePiAgentDir);
   } catch (error) {
-    logger.warn("Failed reading global Pi agent dir for bootstrap", {
+    logger.warn("Failed syncing global Pi agent config into bridge-local config dir", {
       globalAgentDir,
+      bridgePiAgentDir,
       error: error instanceof Error ? error.message : String(error),
-    });
-    return bridgePiAgentDir;
-  }
-
-  const existingTargetFiles = new Set<string>();
-  for await (const entry of Deno.readDir(bridgePiAgentDir)) {
-    if (!entry.isFile) continue;
-    existingTargetFiles.add(entry.name);
-  }
-
-  const filesToCopy = planMissingPiAgentConfigCopies(
-    sourceEntries,
-    existingTargetFiles,
-  );
-
-  for (const fileName of filesToCopy) {
-    const from = join(globalAgentDir, fileName);
-    const to = join(bridgePiAgentDir, fileName);
-    await Deno.copyFile(from, to);
-    logger.info("Bootstrapped bridge-local Pi config file", { from, to });
-  }
-
-  for (const fileName of filterPiAgentConfigFiles([...existingTargetFiles])) {
-    if (filesToCopy.includes(fileName)) continue;
-    logger.debug("Preserved existing bridge-local Pi config file", {
-      fileName,
-      path: join(bridgePiAgentDir, fileName),
     });
   }
 
@@ -520,6 +632,45 @@ export function messageTextForAgent(
   return null;
 }
 
+export function summarizeLoggedText(text: string | null | undefined): {
+  present: boolean;
+  chars: number;
+  lines: number;
+} {
+  if (!text) return { present: false, chars: 0, lines: 0 };
+  return {
+    present: true,
+    chars: text.length,
+    lines: text.split("\n").length,
+  };
+}
+
+export function summarizeIncomingForLog(message: InteractiveIncomingMessage): {
+  from: string | null;
+  kind: InteractiveIncomingKind | null;
+  text: { present: boolean; chars: number; lines: number };
+  attachmentCount: number;
+  hasAudioAttachment: boolean;
+} {
+  return {
+    from: message.from ?? null,
+    kind: message.kind ?? null,
+    text: summarizeLoggedText(message.text ?? null),
+    attachmentCount: message.attachment_count ?? message.attachments?.length ?? 0,
+    hasAudioAttachment: Boolean(message.has_audio_attachment),
+  };
+}
+
+export function summarizeErrorForLog(error: unknown): {
+  name?: string;
+  message: string;
+} {
+  if (error instanceof Error) {
+    return { name: error.name, message: error.message };
+  }
+  return { message: String(error) };
+}
+
 async function listOutboxFiles(attachmentDir: string): Promise<string[]> {
   const files: string[] = [];
   try {
@@ -562,16 +713,17 @@ async function drainAttachmentOutbox(
   logger.info("Sent outbox attachments", { count: files.length, files });
 }
 
+export function formatSignalPayload(message: string): string {
+  return message;
+}
+
 async function sendSignal(
   client: PresageInteractiveClient,
   args: Args,
   message: string,
   attachmentFilepaths: string[] = [],
 ): Promise<void> {
-  const payload = message.length > 3500
-    ? `${message.slice(0, 3500)}\n...[truncated]`
-    : message;
-  const response = await client.send(args.uuid, payload, attachmentFilepaths);
+  const response = await client.send(args.uuid, formatSignalPayload(message), attachmentFilepaths);
   if (!response.ok) {
     logger.warn("Failed sending signal message", { response });
   }
