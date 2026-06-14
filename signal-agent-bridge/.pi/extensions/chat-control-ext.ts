@@ -44,6 +44,7 @@ function modelLabel(model: any): string {
 export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "agent_llm_get",
+    label: "Get agent LLM",
     description: "Get the currently active agent model",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
@@ -57,6 +58,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "agent_llm_set",
+    label: "Set agent LLM",
     description: "Set the active agent model by provider and modelId",
     parameters: Type.Object({
       provider: Type.String(),
@@ -100,11 +102,11 @@ export default function (pi: ExtensionAPI) {
   const bashStartTimes = new Map<string, number>();
 
   pi.on("tool_call", (event) => {
-    if (event.name === "bash") {
+    if (event.toolName === "bash") {
       const error = validateBashCall(event.input);
       if (error) {
         return {
-          status: "reject",
+          block: true,
           reason: error,
         };
       }
@@ -113,19 +115,21 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", (event) => {
-    if (event.name === "bash") {
+    if (event.toolName === "bash") {
       const startedAt = bashStartTimes.get(event.toolCallId);
       bashStartTimes.delete(event.toolCallId);
 
       if (startedAt) {
         const elapsedMs = Date.now() - startedAt;
         if (isBashTimeout(event.input, elapsedMs, event.isError)) {
-          event.output.content = event.output.content.map((content) => {
-            if (content.type === "text") {
-              return { ...content, text: content.text + TIMEOUT_NOTE };
-            }
-            return content;
-          });
+          return {
+            content: event.content.map((content) => {
+              if (content.type === "text") {
+                return { ...content, text: content.text + TIMEOUT_NOTE };
+              }
+              return content;
+            }),
+          };
         }
       }
     }
