@@ -5,7 +5,7 @@ import {
   bridgeHelpText,
   buildCliCommand,
   buildPromptStartLogEvent,
-  cliHandoffStatusText,
+  cliNewSessionStatusText,
   buildRuntimeVersionsEvent,
   buildSignalSendEndEvent,
   chooseBridgeRoute,
@@ -345,13 +345,9 @@ Deno.test("latestSessionFileName returns null when missing", async () => {
   assertEquals(await latestSessionFileName(dir), null);
 });
 
-Deno.test("cliHandoffStatusText explains handoff", () => {
-  const text = cliHandoffStatusText(
-    "cd /repo && PI_CODING_AGENT_DIR=.pi/agent pi --session pi-sessions/a.jsonl",
-  );
-  assertStringIncludes(text, "Continue locally:");
-  assertStringIncludes(text, "pi --session pi-sessions/a.jsonl");
-  assertStringIncludes(text, "Signal bridge has started a new session.");
+Deno.test("cliNewSessionStatusText is separate from command", () => {
+  const text = cliNewSessionStatusText();
+  assertEquals(text, "Signal bridge has started a new session.");
 });
 
 Deno.test("bridgeHelpText lists cli command", () => {

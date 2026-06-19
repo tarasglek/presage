@@ -1226,8 +1226,8 @@ export async function latestSessionFileName(cwd: string): Promise<string | null>
   return latest?.name ?? null;
 }
 
-export function cliHandoffStatusText(command: string): string {
-  return `Continue locally:\n\n${command}\n\nSignal bridge has started a new session.`;
+export function cliNewSessionStatusText(): string {
+  return "Signal bridge has started a new session.";
 }
 
 export type BridgeRoute =
@@ -1970,8 +1970,9 @@ async function main() {
         }
         logger.info("Handling /cli");
         const command = await runtime.cliCommand();
+        await sendQueue.sendStatus(command);
         await runtime.resetSession();
-        await sendQueue.sendStatus(cliHandoffStatusText(command));
+        await sendQueue.sendStatus(cliNewSessionStatusText());
         continue;
       }
 
