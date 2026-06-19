@@ -2,6 +2,7 @@ import { assertEquals, assertExists, assertRejects, assertStringIncludes } from 
 import { dirname, join, resolve } from "node:path";
 import {
   bridgeErrorSignalMessage,
+  bridgeHelpText,
   buildCliCommand,
   buildPromptStartLogEvent,
   cliHandoffStatusText,
@@ -15,6 +16,7 @@ import {
   latestSessionFileName,
   formatTranscribedSignalVoiceNote,
   messageTextForAgent,
+  newSessionStatusText,
   piEventErrorSignalMessage,
   planMissingPiAgentConfigCopies,
   rewriteSessionModelFallback,
@@ -350,6 +352,15 @@ Deno.test("cliHandoffStatusText explains handoff", () => {
   assertStringIncludes(text, "Continue locally:");
   assertStringIncludes(text, "pi --session pi-sessions/a.jsonl");
   assertStringIncludes(text, "Signal bridge has started a new session.");
+});
+
+Deno.test("bridgeHelpText lists cli command", () => {
+  assertStringIncludes(bridgeHelpText(), "/cli");
+});
+
+Deno.test("newSessionStatusText includes commands", () => {
+  assertStringIncludes(newSessionStatusText(), "Started new session");
+  assertStringIncludes(newSessionStatusText(), "Commands: /cli /compact /new /cancel /help");
 });
 
 Deno.test("messageTextForAgent handles text and all attachment refs", () => {

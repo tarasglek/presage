@@ -1769,10 +1769,21 @@ async function transcribeSignalVoiceNote(
   return transcript;
 }
 
-function bridgeHelpText(): string {
+const BRIDGE_COMMANDS = ["/cli", "/compact", "/new", "/cancel", "/help"] as const;
+
+function bridgeCommandListText(): string {
+  return `Commands: ${BRIDGE_COMMANDS.join(" ")}`;
+}
+
+export function newSessionStatusText(): string {
+  return `Started new session (history cleared).\n\n${bridgeCommandListText()}`;
+}
+
+export function bridgeHelpText(): string {
   return [
     "Available commands:",
     "/h, /help - Show this help message",
+    "/cli - Hand off current session to local pi and start fresh in Signal",
     "/cancel - Cancel current response",
     "/compact [instructions] - Compact conversation context",
     "/new - Cancel current response and start new session",
@@ -2035,7 +2046,7 @@ async function main() {
           }
         }
         await runtime.resetSession();
-        await sendQueue.sendStatus("Started new session (history cleared).");
+        await sendQueue.sendStatus(newSessionStatusText());
         continue;
       }
 
