@@ -26,6 +26,7 @@ It also exports `ATTACHMENT_DIR` to the pi process (default: `./attachment-outbo
 
 ## Controls in Signal
 
+- `/cli` — show a local `pi` command to continue the current session outside Signal, then start fresh in Signal
 - `/new` — start fresh session
 - `/abort` — abort current run
 - `/cd <path>` — change cwd and reset session
