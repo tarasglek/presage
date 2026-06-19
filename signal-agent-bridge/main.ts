@@ -42,6 +42,9 @@ type InteractiveIncomingMessage = {
   attachment_count?: number;
   has_audio_attachment?: boolean;
   attachments?: InteractiveIncomingAttachment[];
+  sent_timestamp?: number;
+  receipt_type?: string | null;
+  receipt_timestamps?: number[];
 };
 
 type InteractiveResponse = {
@@ -60,6 +63,7 @@ type RpcCommand =
   | { id?: string; type: "steer"; message: string }
   | { id?: string; type: "abort" }
   | { id?: string; type: "new_session" }
+  | { id?: string; type: "compact"; customInstructions?: string }
   | { id?: string; type: "set_steering_mode"; mode: "all" | "one-at-a-time" }
   | { id?: string; type: "get_last_assistant_text" };
 
@@ -738,6 +742,17 @@ class PresageInteractiveClient {
     });
   }
 
+  async sendReadReceipt(
+    recipientServiceId: string,
+    targetSentTimestamp: number,
+  ): Promise<InteractiveResponse> {
+    return await this.command({
+      command: "send_read_receipt",
+      recipient_service_id: recipientServiceId,
+      target_sent_timestamp: targetSentTimestamp,
+    });
+  }
+
   async waitForOneMessage(): Promise<InteractiveResponse> {
     return await this.command({ command: "wait_for_one_message" });
   }
@@ -834,6 +849,8 @@ export function summarizeIncomingForLog(message: InteractiveIncomingMessage): {
   text: { present: boolean; chars: number; lines: number };
   attachmentCount: number;
   hasAudioAttachment: boolean;
+  receiptType?: string | null;
+  receiptTimestamps?: number[];
 } {
   return {
     from: message.from ?? null,
@@ -842,6 +859,12 @@ export function summarizeIncomingForLog(message: InteractiveIncomingMessage): {
     attachmentCount: message.attachment_count ?? message.attachments?.length ??
       0,
     hasAudioAttachment: Boolean(message.has_audio_attachment),
+    ...(message.kind === "receipt"
+      ? {
+        receiptType: message.receipt_type ?? null,
+        receiptTimestamps: message.receipt_timestamps ?? [],
+      }
+      : {}),
   };
 }
 
@@ -853,6 +876,11 @@ export function summarizeErrorForLog(error: unknown): {
     return { name: error.name, message: error.message };
   }
   return { message: String(error) };
+}
+
+function errorMessageForSignal(error: unknown): string {
+  const summary = summarizeErrorForLog(error);
+  return summary.name ? `${summary.name}: ${summary.message}` : summary.message;
 }
 
 export function summarizeSendResponse(response: InteractiveResponse): {
@@ -948,7 +976,7 @@ async function sendSignal(
   args: Args,
   message: string,
   attachmentFilepaths: string[] = [],
-): Promise<void> {
+): Promise<InteractiveResponse> {
   logOperatorEvent("info", "signal_send_start", {
     message: summarizeLoggedText(message),
     attachmentCount: attachmentFilepaths.length,
@@ -972,6 +1000,167 @@ async function sendSignal(
   }
 
   await drainAttachmentOutbox(client, args);
+  return response;
+}
+
+async function sendReadReceiptSignal(
+  client: PresageInteractiveClient,
+  message: InteractiveIncomingMessage,
+): Promise<void> {
+  const targetSentTimestamp = message.sent_timestamp;
+  if (!targetSentTimestamp) return;
+  logger.info("signal_read_receipt_start", {
+    recipientServiceId: message.from,
+    targetSentTimestamp,
+  });
+  const response = await client.sendReadReceipt(message.from, targetSentTimestamp);
+  logger.info("signal_read_receipt_end", {
+    ok: Boolean(response.ok),
+    response: summarizeSendResponse(response),
+    targetSentTimestamp,
+  });
+  if (!response.ok) {
+    logger.warn("signal_read_receipt_failure", {
+      response: summarizeSendResponse(response),
+      targetSentTimestamp,
+    });
+  }
+}
+
+type TrackedFinalReply = {
+  id: string;
+  text: string;
+  attempts: Array<{ sentTimestamp: number; sentAt: number }>;
+  delivered: boolean;
+  nextRetryIndex: number;
+};
+
+const FINAL_DELIVERY_RETRY_DELAYS_MS = [60_000, 180_000] as const;
+
+class SignalSendQueue {
+  private queue = Promise.resolve();
+  private finals = new Map<string, TrackedFinalReply>();
+  private finalBySentTimestamp = new Map<number, string>();
+  private watchdog?: ReturnType<typeof setInterval>;
+
+  constructor(
+    private client: PresageInteractiveClient,
+    private args: Args,
+  ) {
+    this.watchdog = setInterval(() => this.checkFinalDelivery(), 5_000);
+  }
+
+  setClient(client: PresageInteractiveClient): void {
+    this.client = client;
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(task);
+    this.queue = next.then(() => {}, () => {});
+    return next;
+  }
+
+  sendStatus(message: string, attachmentFilepaths: string[] = []): Promise<void> {
+    return this.enqueue(async () => {
+      await sendSignal(this.client, this.args, message, attachmentFilepaths);
+    });
+  }
+
+  sendWork(message: string, attachmentFilepaths: string[] = []): Promise<void> {
+    return this.sendStatus(message, attachmentFilepaths);
+  }
+
+  sendFinal(message: string): Promise<void> {
+    const id = crypto.randomUUID();
+    const tracked: TrackedFinalReply = {
+      id,
+      text: message,
+      attempts: [],
+      delivered: false,
+      nextRetryIndex: 0,
+    };
+    this.finals.set(id, tracked);
+    return this.enqueue(() => this.sendFinalAttempt(tracked, "initial"));
+  }
+
+  private async sendFinalAttempt(
+    tracked: TrackedFinalReply,
+    reason: "initial" | "retry",
+  ): Promise<void> {
+    if (tracked.delivered) return;
+    logger.info("signal_final_delivery_attempt", {
+      id: tracked.id,
+      reason,
+      attempt: tracked.attempts.length + 1,
+    });
+    const response = await sendSignal(this.client, this.args, tracked.text);
+    const sentTimestamp = response.sent_timestamp;
+    if (!response.ok || typeof sentTimestamp !== "number") {
+      logger.warn("signal_final_delivery_send_failed", {
+        id: tracked.id,
+        response: summarizeSendResponse(response),
+      });
+      return;
+    }
+    tracked.attempts.push({ sentTimestamp, sentAt: Date.now() });
+    this.finalBySentTimestamp.set(sentTimestamp, tracked.id);
+  }
+
+  noteReceipt(message: InteractiveIncomingMessage): void {
+    const receiptType = (message.receipt_type ?? "").toLowerCase();
+    if (receiptType !== "delivery" && receiptType !== "read") return;
+    for (const sentTimestamp of message.receipt_timestamps ?? []) {
+      const id = this.finalBySentTimestamp.get(sentTimestamp);
+      if (!id) continue;
+      const tracked = this.finals.get(id);
+      if (!tracked) continue;
+      if (receiptType === "delivery" || receiptType === "read") {
+        tracked.delivered = true;
+        this.finals.delete(id);
+        logger.info("signal_final_delivery_confirmed", {
+          id,
+          receiptType,
+          sentTimestamp,
+          attempts: tracked.attempts.length,
+        });
+      }
+    }
+  }
+
+  private checkFinalDelivery(): void {
+    const now = Date.now();
+    for (const tracked of this.finals.values()) {
+      if (tracked.delivered || tracked.attempts.length === 0) continue;
+      if (tracked.nextRetryIndex >= FINAL_DELIVERY_RETRY_DELAYS_MS.length) {
+        const firstSentAt = tracked.attempts[0].sentAt;
+        const lastDelay = FINAL_DELIVERY_RETRY_DELAYS_MS.at(-1) ?? 0;
+        if (now - firstSentAt >= lastDelay + 60_000) {
+          logger.warn("signal_final_delivery_unknown", {
+            id: tracked.id,
+            attempts: tracked.attempts.map((a) => a.sentTimestamp),
+          });
+          this.finals.delete(tracked.id);
+        }
+        continue;
+      }
+      const firstSentAt = tracked.attempts[0].sentAt;
+      const delay = FINAL_DELIVERY_RETRY_DELAYS_MS[tracked.nextRetryIndex];
+      if (now - firstSentAt < delay) continue;
+      tracked.nextRetryIndex++;
+      void this.enqueue(() => this.sendFinalAttempt(tracked, "retry")).catch(
+        (error) => {
+          logger.warn("signal_final_delivery_retry_error", {
+            id: tracked.id,
+            error: summarizeErrorForLog(error),
+          });
+        },
+      );
+    }
+  }
+
+  sendReadReceipt(message: InteractiveIncomingMessage): Promise<void> {
+    return this.enqueue(() => sendReadReceiptSignal(this.client, message));
+  }
 }
 
 const IGNORE_PREFIXES = [
@@ -997,24 +1186,34 @@ export function classifyIncomingText(text: string): "message" | "ignore" {
   return "message";
 }
 
-function isLocalCommand(text: string): boolean {
-  const trimmed = text.trim();
-  return (
-    trimmed === "/abort" ||
-    trimmed === "/new" ||
-    trimmed === "/pwd" ||
-    trimmed === "/ls" ||
-    trimmed.startsWith("/ls ") ||
-    trimmed.startsWith("/cd ")
-  );
-}
+export type BridgeRoute =
+  | { type: "help" }
+  | { type: "new" }
+  | { type: "cancel" }
+  | { type: "cli" }
+  | { type: "compact"; customInstructions?: string }
+  | { type: "prompt" }
+  | { type: "steer" };
 
-export function chooseMessageAction(
+export function chooseBridgeRoute(
   text: string,
-  isStreaming: boolean,
-): "local_command" | "prompt" | "steer" {
-  if (isLocalCommand(text)) return "local_command";
-  return isStreaming ? "steer" : "prompt";
+  hasActivePrompt: boolean,
+): BridgeRoute {
+  const trimmed = text.trim();
+  if (trimmed === "/h" || trimmed === "/help") return { type: "help" };
+  if (trimmed === "/new") return { type: "new" };
+  if (trimmed === "/cancel") return { type: "cancel" };
+  if (trimmed === "/cli") return { type: "cli" };
+  if (trimmed === "/compact") {
+    return { type: "compact", customInstructions: undefined };
+  }
+  if (trimmed.startsWith("/compact ")) {
+    return {
+      type: "compact",
+      customInstructions: trimmed.slice("/compact ".length).trim() || undefined,
+    };
+  }
+  return hasActivePrompt ? { type: "steer" } : { type: "prompt" };
 }
 
 type ToolTrace = {
@@ -1100,6 +1299,8 @@ class RpcClient {
       "./pi-sessions/",
       "--extension",
       resolve(this.cwd, ".pi/extensions/chat-control-ext.ts"),
+      "--extension",
+      resolve(this.cwd, ".pi/extensions/pi-shared-provider.ts"),
     ];
     for (const skillPath of this.skillPaths) {
       args.push("--skill", skillPath);
@@ -1123,6 +1324,7 @@ class RpcClient {
       cwd: this.cwd,
       env: {
         ...Deno.env.toObject(),
+        NO_COLOR: "1",
         ATTACHMENT_DIR: this.attachmentDir,
         PI_CODING_AGENT_DIR: this.piAgentDir,
       },
@@ -1334,6 +1536,17 @@ class AgentRuntime {
     await this.rpc.send({ type: "new_session" });
   }
 
+  async compact(customInstructions?: string): Promise<string> {
+    const response = await this.rpc.send({
+      type: "compact",
+      customInstructions,
+    });
+    const summary = typeof response.data?.summary === "string"
+      ? response.data.summary
+      : null;
+    return summary ?? "Compacted.";
+  }
+
   async abort() {
     await this.rpc.send({ type: "abort" });
   }
@@ -1458,6 +1671,10 @@ class AgentRuntime {
     }
   }
 
+  async restartSessionRpc() {
+    await this.restartRpc();
+  }
+
   private async restartRpc() {
     await this.rpc.stop();
     this.rpc = new RpcClient(
@@ -1501,89 +1718,14 @@ async function transcribeSignalVoiceNote(
   return transcript;
 }
 
-async function handleCommand(
-  text: string,
-  runtime: AgentRuntime,
-  signal: PresageInteractiveClient,
-  args: Args,
-): Promise<void> {
-  if (text === "/h" || text === "/help") {
-    logger.info("Handling /help");
-    const helpText = [
-      "Available commands:",
-      "/h, /help - Show this help message",
-      "/abort - Abort the current request",
-      "/new - Start a new session (history cleared)",
-      "/cd <path> - Change working directory and reset session",
-      "/pwd - Print current working directory",
-      "/ls [path] - Run `ls -la` and reset session",
-    ].join("\n");
-    await sendSignal(signal, args, helpText);
-    return;
-  }
-  if (text === "/abort") {
-    logger.info("Handling /abort");
-    await runtime.abort();
-    await sendSignal(signal, args, "Aborted.");
-    return;
-  }
-  if (text === "/new") {
-    logger.info("Handling /new");
-    await runtime.resetSession();
-    await sendSignal(
-      signal,
-      args,
-      "Started new session (history cleared).",
-    );
-    return;
-  }
-  if (text.startsWith("/cd ")) {
-    const requested = text.slice(4).trim();
-    logger.info("Handling /cd", { requested });
-    await runtime.setCwd(requested);
-    await sendSignal(
-      signal,
-      args,
-      `Changed directory to ${runtime.getCwd()}.`,
-    );
-    return;
-  }
-  if (text === "/pwd") {
-    logger.info("Handling /pwd");
-    await sendSignal(signal, args, runtime.getCwd());
-    return;
-  }
-
-  if (text.startsWith("/ls")) {
-    const suffix = text.slice(3).trim();
-    const listPath = suffix
-      ? resolve(runtime.getCwd(), suffix)
-      : runtime.getCwd();
-    logger.info("Handling /ls", { listPath });
-
-    const res = await run("ls", ["-la", listPath], runtime.getCwd());
-    await sendSignal(
-      signal,
-      args,
-      (res.stdout || res.stderr || "(no output)").trim(),
-    );
-    return;
-  }
-
-  const action = chooseMessageAction(text, runtime.getStreaming());
-  if (action === "steer") {
-    logger.info("steer_forwarded", {
-      text: summarizeLoggedText(text),
-      busy: true,
-    });
-    await runtime.steer(text);
-    return;
-  }
-
-  const reply = await runtime.prompt(text, async (workLine) => {
-    await sendSignal(signal, args, workLine);
-  });
-  await sendSignal(signal, args, reply);
+function bridgeHelpText(): string {
+  return [
+    "Available commands:",
+    "/h, /help - Show this help message",
+    "/cancel - Cancel current response",
+    "/compact [instructions] - Compact conversation context",
+    "/new - Cancel current response and start new session",
+  ].join("\n");
 }
 
 export function bridgeErrorSignalMessage(_error: unknown): string | null {
@@ -1623,10 +1765,67 @@ async function main() {
 
   let signal = new PresageInteractiveClient(args.presage);
   await signal.start();
+  const sendQueue = new SignalSendQueue(signal, args);
+  type ActiveOp = { kind: "prompt" | "compact"; id: number };
+  const activeOp: { current: ActiveOp | null } = { current: null };
+  let activeOpId = 0;
+
+  function startPrompt(text: string): void {
+    const op = { kind: "prompt" as const, id: ++activeOpId };
+    activeOp.current = op;
+    void (async () => {
+      try {
+        const reply = await runtime.prompt(text, async (workLine) => {
+          if (activeOp.current?.id !== op.id) return;
+          void sendQueue.sendWork(workLine).catch((error) => {
+            logger.error("signal_work_send_error", {
+              error: summarizeErrorForLog(error),
+            });
+          });
+        });
+        if (activeOp.current?.id !== op.id) return;
+        activeOp.current = null;
+        await sendQueue.sendFinal(reply);
+      } catch (error) {
+        logger.error("prompt_task_error", {
+          error: summarizeErrorForLog(error),
+        });
+        if (activeOp.current?.id !== op.id) return;
+        activeOp.current = null;
+        await sendQueue.sendStatus(`Prompt failed: ${errorMessageForSignal(error)}`);
+      }
+    })();
+  }
+
+  function startCompact(customInstructions?: string): void {
+    const op = { kind: "compact" as const, id: ++activeOpId };
+    activeOp.current = op;
+    void (async () => {
+      try {
+        logger.info("Handling /compact", {
+          hasCustomInstructions: Boolean(customInstructions),
+        });
+        await runtime.compact(customInstructions);
+        if (activeOp.current?.id !== op.id) return;
+        activeOp.current = null;
+        await sendQueue.sendStatus("Compacted.");
+      } catch (error) {
+        logger.error("compact_task_error", {
+          error: summarizeErrorForLog(error),
+        });
+        if (activeOp.current?.id !== op.id) return;
+        activeOp.current = null;
+        await sendQueue.sendStatus(`Compact failed: ${errorMessageForSignal(error)}`);
+      }
+    })();
+  }
 
   while (true) {
     try {
       const response = await signal.waitForOneMessage();
+      if (response.ok && response.details === "no_message" && !response.message) {
+        continue;
+      }
       if (!response.ok) {
         logger.warn("presage_client_restart", {
           reason: "wait_for_one_message_not_ok",
@@ -1635,6 +1834,7 @@ async function main() {
         await signal.stop();
         signal = new PresageInteractiveClient(args.presage);
         await signal.start();
+        sendQueue.setClient(signal);
         await new Promise((r) => setTimeout(r, args.pollMs));
         continue;
       }
@@ -1650,6 +1850,12 @@ async function main() {
           from: incoming?.from ?? null,
           reason: "non_target",
         });
+        continue;
+      }
+
+      if (incoming?.kind === "receipt") {
+        logger.debug("incoming_receipt", summarizeIncomingForLog(incoming));
+        sendQueue.noteReceipt(incoming);
         continue;
       }
 
@@ -1690,14 +1896,111 @@ async function main() {
         fallbackText: summarizeLoggedText(fallbackText),
         attachmentCount,
       });
-      await handleCommand(finalText, runtime, signal, args);
+
+      const route = chooseBridgeRoute(
+        finalText,
+        activeOp.current?.kind === "prompt",
+      );
+      if (route.type === "prompt") {
+        if (activeOp.current) {
+          await sendQueue.sendStatus("Compacting. Send /cancel to stop it.");
+          continue;
+        }
+        startPrompt(finalText);
+        if (incoming) {
+          void sendQueue.sendReadReceipt(incoming).catch((error) => {
+            logger.warn("signal_read_receipt_task_error", {
+              error: summarizeErrorForLog(error),
+            });
+          });
+        }
+        continue;
+      }
+
+      if (route.type === "steer") {
+        try {
+          await runtime.steer(finalText);
+          logger.info("steer_forwarded", {
+            text: summarizeLoggedText(finalText),
+            busy: true,
+          });
+          if (incoming) {
+            void sendQueue.sendReadReceipt(incoming).catch((error) => {
+              logger.warn("signal_read_receipt_task_error", {
+                error: summarizeErrorForLog(error),
+              });
+            });
+          }
+        } catch (error) {
+          logger.error("steer_error", {
+            error: summarizeErrorForLog(error),
+          });
+          await sendQueue.sendStatus(`Steer failed: ${errorMessageForSignal(error)}`);
+        }
+        continue;
+      }
+
+      if (route.type === "cancel") {
+        const op = activeOp.current;
+        if (!op) {
+          await sendQueue.sendStatus("Nothing running.");
+          continue;
+        }
+        logger.info("Handling /cancel", { kind: op.kind });
+        activeOpId++;
+        activeOp.current = null;
+        if (op.kind === "compact") {
+          await runtime.restartSessionRpc();
+          await sendQueue.sendStatus("Compaction cancelled.");
+        } else {
+          await runtime.abort();
+          await sendQueue.sendStatus("Cancel requested.");
+        }
+        continue;
+      }
+
+      if (route.type === "new") {
+        const op = activeOp.current;
+        logger.info("Handling /new", { busy: Boolean(op), kind: op?.kind });
+        if (op) {
+          activeOpId++;
+          activeOp.current = null;
+          if (op.kind === "compact") {
+            await runtime.restartSessionRpc();
+          } else {
+            await runtime.abort();
+          }
+        }
+        await runtime.resetSession();
+        await sendQueue.sendStatus("Started new session (history cleared).");
+        continue;
+      }
+
+      if (route.type === "compact") {
+        if (activeOp.current) {
+          await sendQueue.sendStatus(
+            activeOp.current.kind === "compact"
+              ? "Already compacting."
+              : "Cannot compact while running. Use /cancel first.",
+          );
+          continue;
+        }
+        startCompact(route.customInstructions);
+        continue;
+      }
+
+      if (route.type === "help") {
+        logger.info("Handling /help");
+        await sendQueue.sendStatus(bridgeHelpText());
+        continue;
+      }
     } catch (error) {
       logger.error("bridge_error", {
         error: summarizeErrorForLog(error),
       });
       const signalMessage = bridgeErrorSignalMessage(error);
       if (signalMessage) {
-        await sendSignal(signal, args, signalMessage);
+        await sendQueue.sendStatus(signalMessage);
       }
       await new Promise((r) => setTimeout(r, args.pollMs));
     }

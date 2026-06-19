@@ -5,7 +5,7 @@ import {
   buildPromptStartLogEvent,
   buildRuntimeVersionsEvent,
   buildSignalSendEndEvent,
-  chooseMessageAction,
+  chooseBridgeRoute,
   classifyIncomingText,
   fallbackModelForPiError,
   filterPiAgentConfigFiles,
@@ -276,12 +276,18 @@ Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
   assertEquals(classifyIncomingText("hello"), "message");
 });
 
-Deno.test("chooseMessageAction routes busy normal messages to steer", () => {
-  assertEquals(chooseMessageAction("hello", false), "prompt");
-  assertEquals(chooseMessageAction("hello", true), "steer");
-  assertEquals(chooseMessageAction("/new", true), "local_command");
-  assertEquals(chooseMessageAction("/pwd", false), "local_command");
-  assertEquals(chooseMessageAction("/newton", true), "steer");
+Deno.test("chooseBridgeRoute routes active normal messages to steer", () => {
+  assertEquals(chooseBridgeRoute("hello", false), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("hello", true), { type: "steer" });
+  assertEquals(chooseBridgeRoute("/new", true), { type: "new" });
+  assertEquals(chooseBridgeRoute("/cancel", true), { type: "cancel" });
+  assertEquals(chooseBridgeRoute("/pwd", false), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("/newton", true), { type: "steer" });
+});
+
+Deno.test("chooseBridgeRoute recognizes cli command", () => {
+  assertEquals(chooseBridgeRoute("/cli", false), { type: "cli" });
+  assertEquals(chooseBridgeRoute(" /cli ", true), { type: "cli" });
 });
 
 Deno.test("messageTextForAgent handles text and all attachment refs", () => {

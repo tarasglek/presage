@@ -2,6 +2,7 @@ use std::convert::TryInto;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{anyhow, bail, Context as _};
@@ -326,6 +327,10 @@ enum InteractiveCommand {
         recipient_service_id: String,
         target_sent_timestamp: u64,
     },
+    SendReadReceipt {
+        recipient_service_id: String,
+        target_sent_timestamp: u64,
+    },
     WaitForOneMessage,
 }
 
@@ -407,6 +412,8 @@ struct InteractiveIncomingMessage {
     attachment_count: usize,
     has_audio_attachment: bool,
     attachments: Vec<InteractiveIncomingAttachment>,
+    receipt_type: Option<String>,
+    receipt_timestamps: Vec<u64>,
 }
 
 fn parse_interactive_service_id(input: &str) -> anyhow::Result<ServiceId> {
@@ -502,6 +509,8 @@ async fn parse_interactive_incoming_message<S: Store>(
                 attachment_count,
                 has_audio_attachment,
                 attachments: parsed_attachments,
+                receipt_type: None,
+                receipt_timestamps: vec![],
             }
         }
         ContentBody::EditMessage(_) => InteractiveIncomingMessage {
@@ -514,6 +523,8 @@ async fn parse_interactive_incoming_message<S: Store>(
             attachment_count: 0,
             has_audio_attachment: false,
             attachments: vec![],
+            receipt_type: None,
+            receipt_timestamps: vec![],
         },
         ContentBody::TypingMessage(_) => InteractiveIncomingMessage {
             from: from.clone(),
@@ -525,8 +536,13 @@ async fn parse_interactive_incoming_message<S: Store>(
             attachment_count: 0,
             has_audio_attachment: false,
             attachments: vec![],
+            receipt_type: None,
+            receipt_timestamps: vec![],
         },
-        ContentBody::ReceiptMessage(_) => InteractiveIncomingMessage {
+        ContentBody::ReceiptMessage(ReceiptMessage {
+            r#type: receipt_type,
+            timestamp,
+        }) => InteractiveIncomingMessage {
             from: from.clone(),
             thread_kind: thread_kind.clone(),
             thread_id: thread_id.clone(),
@@ -536,6 +552,10 @@ async fn parse_interactive_incoming_message<S: Store>(
             attachment_count: 0,
             has_audio_attachment: false,
             attachments: vec![],
+            receipt_type: receipt_message::Type::try_from(receipt_type.unwrap_or_default())
+                .ok()
+                .map(|t| format!("{t:?}")),
+            receipt_timestamps: timestamp.clone(),
         },
         _ => InteractiveIncomingMessage {
             from,
@@ -547,6 +567,8 @@ async fn parse_interactive_incoming_message<S: Store>(
             attachment_count: 0,
             has_audio_attachment: false,
             attachments: vec![],
+            receipt_type: None,
+            receipt_timestamps: vec![],
         },
     }
 }
@@ -859,18 +881,105 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                     }
                 }
             }
+            InteractiveCommand::SendReadReceipt {
+                recipient_service_id,
+                target_sent_timestamp,
+            } => {
+                if let Some(reason) = outbound_block_reason(&state) {
+                    emit_json(json!(InteractiveResponse {
+                        ok: false,
+                        command: "send_read_receipt",
+                        outbound_valid: state.outbound_valid,
+                        inbound_valid: state.inbound_valid,
+                        send_paused: state.send_paused,
+                        details: Some(reason.to_string()),
+                        message: None,
+                        sent_timestamp: None,
+                    }));
+                    continue;
+                }
+
+                let recipient = match parse_interactive_service_id(&recipient_service_id) {
+                    Ok(recipient) => recipient,
+                    Err(error) => {
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "send_read_receipt",
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
+                            details: Some(error.to_string()),
+                            message: None,
+                            sent_timestamp: None,
+                        }));
+                        continue;
+                    }
+                };
+
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("Time went backwards")
+                    .as_millis() as u64;
+
+                let receipt_message = ReceiptMessage {
+                    r#type: Some(receipt_message::Type::Read.into()),
+                    timestamp: vec![target_sent_timestamp],
+                };
+
+                match manager
+                    .send_message(
+                        recipient,
+                        ContentBody::ReceiptMessage(receipt_message),
+                        timestamp,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        state.outbound_valid = true;
+                        emit_json(json!(InteractiveResponse {
+                            ok: true,
+                            command: "send_read_receipt",
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
+                            details: None,
+                            message: None,
+                            sent_timestamp: Some(timestamp),
+                        }));
+                    }
+                    Err(error) => {
+                        state.outbound_valid = false;
+                        state.send_paused = true;
+                        emit_json(json!(InteractiveResponse {
+                            ok: false,
+                            command: "send_read_receipt",
+                            outbound_valid: state.outbound_valid,
+                            inbound_valid: state.inbound_valid,
+                            send_paused: state.send_paused,
+                            details: Some(format!(
+                                "read receipt failed; wait_for_one_message required: {error}"
+                            )),
+                            message: None,
+                            sent_timestamp: None,
+                        }));
+                    }
+                }
+            }
             InteractiveCommand::WaitForOneMessage => {
                 let mut content: Option<Content> = None;
-                while let Some(item) = messages.next().await {
-                    match item {
-                        Received::QueueEmpty => {
-                            apply_queue_empty(&mut state);
-                        }
-                        Received::Content(next) => {
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(250), messages.next()).await {
+                        Ok(Some(Received::QueueEmpty)) => apply_queue_empty(&mut state),
+                        Ok(Some(Received::Content(next))) => {
                             content = Some(*next);
                             break;
                         }
-                        Received::Contacts => continue,
+                        Ok(Some(Received::Contacts)) => continue,
+                        Ok(None) => {
+                            state.inbound_valid = false;
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
 
@@ -897,14 +1006,17 @@ async fn run_interactive_mode<S: Store>(store: S) -> anyhow::Result<()> {
                         }));
                     }
                     None => {
-                        state.inbound_valid = false;
                         emit_json(json!(InteractiveResponse {
-                            ok: false,
+                            ok: state.inbound_valid,
                             command: "wait_for_one_message",
                             outbound_valid: state.outbound_valid,
                             inbound_valid: state.inbound_valid,
                             send_paused: state.send_paused,
-                            details: Some("message stream ended unexpectedly".to_string()),
+                            details: Some(if state.inbound_valid {
+                                "no_message".to_string()
+                            } else {
+                                "message stream ended unexpectedly".to_string()
+                            }),
                             message: None,
                             sent_timestamp: None,
                         }));

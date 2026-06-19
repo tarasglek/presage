@@ -14,7 +14,9 @@ export function validateBashCall(input: any): string | null {
   if (timeout === undefined || timeout === null) {
     return "bash requires an explicit timeout parameter";
   }
-  if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) {
+  if (
+    typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0
+  ) {
     return "bash timeout must be > 0";
   }
   if (timeout > MAX_BASH_TIMEOUT_SECONDS) {
@@ -41,6 +43,43 @@ function modelLabel(model: any): string {
   return `${model.provider ?? "unknown"}/${model.id ?? "unknown"}`;
 }
 
+export async function switchSessionExplicit(ctx: any, sessionPath: string) {
+  const before = ctx.sessionManager?.getSessionFile?.();
+
+  if (typeof ctx.switchSession !== "function") {
+    return {
+      content: [{
+        type: "text" as const,
+        text: "Session switching is unavailable in this context",
+      }],
+      details: {
+        success: false,
+        reason: "switch_session_unavailable",
+        before,
+        requested: sessionPath,
+      },
+    };
+  }
+
+  const result = await ctx.switchSession(sessionPath);
+  const cancelled = result?.cancelled === true;
+
+  return {
+    content: [{
+      type: "text" as const,
+      text: cancelled
+        ? `Session switch cancelled: ${sessionPath}`
+        : `Session switched: ${before ?? "none"} -> ${sessionPath}`,
+    }],
+    details: {
+      success: !cancelled,
+      cancelled,
+      before,
+      requested: sessionPath,
+    },
+  };
+}
+
 export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "agent_llm_get",
@@ -50,7 +89,10 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const current = (ctx as any).model ?? null;
       return {
-        content: [{ type: "text", text: `Current model: ${modelLabel(current)}` }],
+        content: [{
+          type: "text",
+          text: `Current model: ${modelLabel(current)}`,
+        }],
         details: { current },
       };
     },
@@ -70,7 +112,10 @@ export default function (pi: ExtensionAPI) {
 
       if (!target) {
         return {
-          content: [{ type: "text", text: `Model not found: ${params.provider}/${params.modelId}` }],
+          content: [{
+            type: "text",
+            text: `Model not found: ${params.provider}/${params.modelId}`,
+          }],
           details: {
             success: false,
             reason: "model_not_found",
@@ -96,6 +141,18 @@ export default function (pi: ExtensionAPI) {
           requested: params,
         },
       };
+    },
+  });
+
+  pi.registerTool({
+    name: "agent_session_set",
+    label: "Set agent session",
+    description: "Switch to an explicit session file path",
+    parameters: Type.Object({
+      sessionPath: Type.String(),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return await switchSessionExplicit(ctx, params.sessionPath);
     },
   });
 
