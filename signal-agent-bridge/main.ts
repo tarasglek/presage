@@ -1203,6 +1203,29 @@ export function buildCliCommand(
   return `${cd} && ${env} pi --session-dir ./pi-sessions/ --continue`;
 }
 
+export async function latestSessionFileName(cwd: string): Promise<string | null> {
+  const sessionDir = resolve(cwd, "pi-sessions");
+  let latest: { name: string; mtime: number } | null = null;
+  try {
+    for await (const entry of Deno.readDir(sessionDir)) {
+      if (!entry.isFile || !entry.name.endsWith(".jsonl")) continue;
+      const path = join(sessionDir, entry.name);
+      const stat = await Deno.stat(path);
+      const mtime = stat.mtime?.getTime() ?? 0;
+      if (!latest || mtime > latest.mtime) {
+        latest = { name: entry.name, mtime };
+      }
+    }
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return null;
+    logger.warn("cli_session_discovery_error", {
+      error: summarizeErrorForLog(error),
+    });
+    return null;
+  }
+  return latest?.name ?? null;
+}
+
 export type BridgeRoute =
   | { type: "help" }
   | { type: "new" }

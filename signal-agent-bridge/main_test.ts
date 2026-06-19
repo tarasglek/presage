@@ -11,6 +11,7 @@ import {
   fallbackModelForPiError,
   filterPiAgentConfigFiles,
   formatSignalPayload,
+  latestSessionFileName,
   formatTranscribedSignalVoiceNote,
   messageTextForAgent,
   piEventErrorSignalMessage,
@@ -322,6 +323,23 @@ Deno.test("buildCliCommand shell-quotes unsafe paths", () => {
     command,
     "cd '/repo/with space/signal-agent-bridge' && PI_CODING_AGENT_DIR=.pi/agent pi --session 'pi-sessions/file with '\\'' quote.jsonl'",
   );
+});
+
+Deno.test("latestSessionFileName returns newest jsonl file", async () => {
+  const dir = await Deno.makeTempDir();
+  const sessionDir = `${dir}/pi-sessions`;
+  await Deno.mkdir(sessionDir);
+  await Deno.writeTextFile(`${sessionDir}/old.jsonl`, "old");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await Deno.writeTextFile(`${sessionDir}/new.jsonl`, "new");
+  await Deno.writeTextFile(`${sessionDir}/ignore.txt`, "ignore");
+
+  assertEquals(await latestSessionFileName(dir), "new.jsonl");
+});
+
+Deno.test("latestSessionFileName returns null when missing", async () => {
+  const dir = await Deno.makeTempDir();
+  assertEquals(await latestSessionFileName(dir), null);
 });
 
 Deno.test("messageTextForAgent handles text and all attachment refs", () => {
