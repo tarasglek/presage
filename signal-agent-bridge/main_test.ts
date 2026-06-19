@@ -2,6 +2,7 @@ import { assertEquals, assertExists, assertRejects } from "@std/assert";
 import { dirname, join, resolve } from "node:path";
 import {
   bridgeErrorSignalMessage,
+  buildCliCommand,
   buildPromptStartLogEvent,
   buildRuntimeVersionsEvent,
   buildSignalSendEndEvent,
@@ -288,6 +289,39 @@ Deno.test("chooseBridgeRoute routes active normal messages to steer", () => {
 Deno.test("chooseBridgeRoute recognizes cli command", () => {
   assertEquals(chooseBridgeRoute("/cli", false), { type: "cli" });
   assertEquals(chooseBridgeRoute(" /cli ", true), { type: "cli" });
+});
+
+Deno.test("buildCliCommand uses exact relative session path", () => {
+  const command = buildCliCommand({
+    cwd: "/repo/signal-agent-bridge",
+    sessionFileName: "2026-06-14T10-06-32-821Z_019ec598-e775-73a2-a3cc-9d3121f2328b.jsonl",
+  });
+  assertEquals(
+    command,
+    "cd /repo/signal-agent-bridge && PI_CODING_AGENT_DIR=.pi/agent pi --session pi-sessions/2026-06-14T10-06-32-821Z_019ec598-e775-73a2-a3cc-9d3121f2328b.jsonl",
+  );
+});
+
+Deno.test("buildCliCommand falls back to continue without session file", () => {
+  const command = buildCliCommand({
+    cwd: "/repo/signal-agent-bridge",
+    sessionFileName: null,
+  });
+  assertEquals(
+    command,
+    "cd /repo/signal-agent-bridge && PI_CODING_AGENT_DIR=.pi/agent pi --session-dir ./pi-sessions/ --continue",
+  );
+});
+
+Deno.test("buildCliCommand shell-quotes unsafe paths", () => {
+  const command = buildCliCommand({
+    cwd: "/repo/with space/signal-agent-bridge",
+    sessionFileName: "file with ' quote.jsonl",
+  });
+  assertEquals(
+    command,
+    "cd '/repo/with space/signal-agent-bridge' && PI_CODING_AGENT_DIR=.pi/agent pi --session 'pi-sessions/file with '\\'' quote.jsonl'",
+  );
 });
 
 Deno.test("messageTextForAgent handles text and all attachment refs", () => {

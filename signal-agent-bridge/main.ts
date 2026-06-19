@@ -1186,6 +1186,23 @@ export function classifyIncomingText(text: string): "message" | "ignore" {
   return "message";
 }
 
+function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export function buildCliCommand(
+  options: { cwd: string; sessionFileName: string | null },
+): string {
+  const cd = `cd ${shellQuote(options.cwd)}`;
+  const env = "PI_CODING_AGENT_DIR=.pi/agent";
+  if (options.sessionFileName) {
+    const sessionPath = `pi-sessions/${options.sessionFileName}`;
+    return `${cd} && ${env} pi --session ${shellQuote(sessionPath)}`;
+  }
+  return `${cd} && ${env} pi --session-dir ./pi-sessions/ --continue`;
+}
+
 export type BridgeRoute =
   | { type: "help" }
   | { type: "new" }
