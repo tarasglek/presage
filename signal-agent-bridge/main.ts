@@ -1226,6 +1226,10 @@ export async function latestSessionFileName(cwd: string): Promise<string | null>
   return latest?.name ?? null;
 }
 
+export function cliHandoffStatusText(command: string): string {
+  return `Continue locally:\n\n${command}\n\nSignal bridge has started a new session.`;
+}
+
 export type BridgeRoute =
   | { type: "help" }
   | { type: "new" }
@@ -1574,6 +1578,13 @@ class AgentRuntime {
 
   async resetSession() {
     await this.rpc.send({ type: "new_session" });
+  }
+
+  async cliCommand(): Promise<string> {
+    return buildCliCommand({
+      cwd: this.cwd,
+      sessionFileName: await latestSessionFileName(this.cwd),
+    });
   }
 
   async compact(customInstructions?: string): Promise<string> {
@@ -1941,6 +1952,18 @@ async function main() {
         finalText,
         activeOp.current?.kind === "prompt",
       );
+      if (route.type === "cli") {
+        if (activeOp.current) {
+          await sendQueue.sendStatus("Cannot hand off while running. Use /cancel first.");
+          continue;
+        }
+        logger.info("Handling /cli");
+        const command = await runtime.cliCommand();
+        await runtime.resetSession();
+        await sendQueue.sendStatus(cliHandoffStatusText(command));
+        continue;
+      }
+
       if (route.type === "prompt") {
         if (activeOp.current) {
           await sendQueue.sendStatus("Compacting. Send /cancel to stop it.");

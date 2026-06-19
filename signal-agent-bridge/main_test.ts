@@ -1,9 +1,10 @@
-import { assertEquals, assertExists, assertRejects } from "@std/assert";
+import { assertEquals, assertExists, assertRejects, assertStringIncludes } from "@std/assert";
 import { dirname, join, resolve } from "node:path";
 import {
   bridgeErrorSignalMessage,
   buildCliCommand,
   buildPromptStartLogEvent,
+  cliHandoffStatusText,
   buildRuntimeVersionsEvent,
   buildSignalSendEndEvent,
   chooseBridgeRoute,
@@ -340,6 +341,15 @@ Deno.test("latestSessionFileName returns newest jsonl file", async () => {
 Deno.test("latestSessionFileName returns null when missing", async () => {
   const dir = await Deno.makeTempDir();
   assertEquals(await latestSessionFileName(dir), null);
+});
+
+Deno.test("cliHandoffStatusText explains handoff", () => {
+  const text = cliHandoffStatusText(
+    "cd /repo && PI_CODING_AGENT_DIR=.pi/agent pi --session pi-sessions/a.jsonl",
+  );
+  assertStringIncludes(text, "Continue locally:");
+  assertStringIncludes(text, "pi --session pi-sessions/a.jsonl");
+  assertStringIncludes(text, "Signal bridge has started a new session.");
 });
 
 Deno.test("messageTextForAgent handles text and all attachment refs", () => {
