@@ -1,31 +1,39 @@
-import { assertEquals, assertExists, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assertEquals,
+  assertExists,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { dirname, join, resolve } from "node:path";
 import {
   bridgeErrorSignalMessage,
   bridgeHelpText,
   buildCliCommand,
   buildPromptStartLogEvent,
-  cliNewSessionStatusText,
   buildRuntimeVersionsEvent,
   buildSignalSendEndEvent,
   chooseBridgeRoute,
   classifyIncomingText,
+  cliNewSessionStatusText,
   fallbackModelForPiError,
   filterPiAgentConfigFiles,
   formatSignalPayload,
-  latestSessionFileName,
   formatTranscribedSignalVoiceNote,
+  latestSessionFileName,
   messageTextForAgent,
   newSessionStatusText,
   piEventErrorSignalMessage,
   planMissingPiAgentConfigCopies,
   rewriteSessionModelFallback,
+  shouldConfirmFinalDeliveryReceipt,
   shouldTranscribeSignalVoiceNote,
   summarizeErrorForLog,
   summarizeIncomingForLog,
   summarizeLoggedText,
+  summarizeQueuedToolResultsForSignal,
   summarizeSendResponse,
   syncBridgePiAgentConfig,
+  ToolResultForwardThrottle,
   traceLoggingEnabled,
   traceLogPath,
 } from "./main.ts";
@@ -33,6 +41,64 @@ import {
 Deno.test("formatSignalPayload preserves long final replies", () => {
   const longMessage = "x".repeat(5000);
   assertEquals(formatSignalPayload(longMessage), longMessage);
+});
+
+Deno.test("summarizeQueuedToolResultsForSignal divides cap across queued calls", () => {
+  const message = summarizeQueuedToolResultsForSignal([
+    `tool:read success\n${"a".repeat(100)}`,
+    `tool:bash success\n${"b".repeat(100)}`,
+    `tool:edit success\n${"c".repeat(100)}`,
+  ], 120);
+
+  assertExists(message);
+  assertEquals(message.length <= 120, true);
+  assertStringIncludes(message, "tool:read success");
+  assertStringIncludes(message, "tool:bash success");
+  assertStringIncludes(message, "tool:edit success");
+  assertStringIncludes(message, "...[truncated]");
+});
+
+Deno.test("ToolResultForwardThrottle sends at most once per interval", () => {
+  const throttle = new ToolResultForwardThrottle(60_000, 1200);
+
+  assertEquals(
+    throttle.enqueue("tool:read success\none", 1_000).message,
+    "tool:read success\none",
+  );
+  const second = throttle.enqueue("tool:bash success\ntwo", 30_000);
+
+  assertEquals(second.message, null);
+  assertEquals(second.dueInMs, 31_000);
+  assertEquals(throttle.flush(61_000), "tool:bash success\ntwo");
+});
+
+Deno.test("ToolResultForwardThrottle default cap trims tool output to 600 chars", () => {
+  const throttle = new ToolResultForwardThrottle();
+  const result = throttle.enqueue("x".repeat(1000), 1_000).message;
+
+  assertExists(result);
+  assertEquals(result.length, 600);
+  assertStringIncludes(result, "...[truncated]");
+});
+
+Deno.test("shouldConfirmFinalDeliveryReceipt only confirms read receipts", () => {
+  assertEquals(shouldConfirmFinalDeliveryReceipt("delivery"), false);
+  assertEquals(shouldConfirmFinalDeliveryReceipt("Delivery"), false);
+  assertEquals(shouldConfirmFinalDeliveryReceipt("read"), true);
+  assertEquals(shouldConfirmFinalDeliveryReceipt("Read"), true);
+});
+
+Deno.test("ToolResultForwardThrottle drops queued calls before final reply", () => {
+  const throttle = new ToolResultForwardThrottle(60_000, 1200);
+
+  assertEquals(
+    throttle.enqueue("tool:read success\none", 1_000).message,
+    "tool:read success\none",
+  );
+  assertEquals(throttle.enqueue("tool:bash success\ntwo", 2_000).message, null);
+  throttle.dropQueued();
+
+  assertEquals(throttle.flush(61_000), null);
 });
 
 Deno.test("summarizeLoggedText returns length metadata without content", () => {
@@ -298,7 +364,8 @@ Deno.test("chooseBridgeRoute recognizes cli command", () => {
 Deno.test("buildCliCommand uses exact relative session path", () => {
   const command = buildCliCommand({
     cwd: "/repo/signal-agent-bridge",
-    sessionFileName: "2026-06-14T10-06-32-821Z_019ec598-e775-73a2-a3cc-9d3121f2328b.jsonl",
+    sessionFileName:
+      "2026-06-14T10-06-32-821Z_019ec598-e775-73a2-a3cc-9d3121f2328b.jsonl",
   });
   assertEquals(
     command,
@@ -356,7 +423,10 @@ Deno.test("bridgeHelpText lists cli command", () => {
 
 Deno.test("newSessionStatusText includes commands", () => {
   assertStringIncludes(newSessionStatusText(), "Started new session");
-  assertStringIncludes(newSessionStatusText(), "Commands: /cli /compact /new /cancel /help");
+  assertStringIncludes(
+    newSessionStatusText(),
+    "Commands: /cli /compact /new /cancel /help",
+  );
 });
 
 Deno.test("messageTextForAgent handles text and all attachment refs", () => {

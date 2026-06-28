@@ -971,6 +971,78 @@ export function formatSignalPayload(message: string): string {
   return message;
 }
 
+const TOOL_RESULT_SIGNAL_CAP = 600;
+const TOOL_RESULT_SEND_INTERVAL_MS = 60_000;
+const FINAL_AFTER_TOOL_SEND_GAP_MS = 30_000;
+
+function truncateForSignalCap(text: string, cap: number): string {
+  if (cap <= 0) return "";
+  if (text.length <= cap) return text;
+  const marker = "\n...[truncated]";
+  if (cap <= marker.length) return text.slice(0, cap);
+  return `${text.slice(0, cap - marker.length)}${marker}`;
+}
+
+export function summarizeQueuedToolResultsForSignal(
+  messages: string[],
+  cap = TOOL_RESULT_SIGNAL_CAP,
+): string | null {
+  const useful = messages.map((m) => m.trim()).filter((m) => m.length > 0);
+  if (useful.length === 0) return null;
+  if (useful.length === 1) return truncateForSignalCap(useful[0], cap);
+
+  const separator = "\n\n";
+  const separatorBudget = separator.length * (useful.length - 1);
+  const perMessageCap = Math.max(
+    1,
+    Math.floor((cap - separatorBudget) / useful.length),
+  );
+  const parts = useful.map((message) =>
+    truncateForSignalCap(message, perMessageCap)
+  );
+  return truncateForSignalCap(parts.join(separator), cap);
+}
+
+export class ToolResultForwardThrottle {
+  private queued: string[] = [];
+  private lastSentAt: number | null = null;
+
+  constructor(
+    private intervalMs = TOOL_RESULT_SEND_INTERVAL_MS,
+    private cap = TOOL_RESULT_SIGNAL_CAP,
+  ) {}
+
+  enqueue(
+    message: string,
+    now = Date.now(),
+  ): { message: string | null; dueInMs: number } {
+    const elapsed = this.lastSentAt === null
+      ? this.intervalMs
+      : now - this.lastSentAt;
+    if (elapsed >= this.intervalMs && this.queued.length === 0) {
+      this.lastSentAt = now;
+      return { message: truncateForSignalCap(message, this.cap), dueInMs: 0 };
+    }
+    this.queued.push(message);
+    return { message: null, dueInMs: Math.max(0, this.intervalMs - elapsed) };
+  }
+
+  flush(now = Date.now()): string | null {
+    if (this.queued.length === 0) return null;
+    const elapsed = this.lastSentAt === null
+      ? this.intervalMs
+      : now - this.lastSentAt;
+    if (elapsed < this.intervalMs) return null;
+    const messages = this.queued.splice(0);
+    this.lastSentAt = now;
+    return summarizeQueuedToolResultsForSignal(messages, this.cap);
+  }
+
+  dropQueued(): void {
+    this.queued = [];
+  }
+}
+
 async function sendSignal(
   client: PresageInteractiveClient,
   args: Args,
@@ -1013,7 +1085,10 @@ async function sendReadReceiptSignal(
     recipientServiceId: message.from,
     targetSentTimestamp,
   });
-  const response = await client.sendReadReceipt(message.from, targetSentTimestamp);
+  const response = await client.sendReadReceipt(
+    message.from,
+    targetSentTimestamp,
+  );
   logger.info("signal_read_receipt_end", {
     ok: Boolean(response.ok),
     response: summarizeSendResponse(response),
@@ -1037,11 +1112,20 @@ type TrackedFinalReply = {
 
 const FINAL_DELIVERY_RETRY_DELAYS_MS = [60_000, 180_000] as const;
 
+export function shouldConfirmFinalDeliveryReceipt(
+  receiptType: string,
+): boolean {
+  return receiptType.toLowerCase() === "read";
+}
+
 class SignalSendQueue {
   private queue = Promise.resolve();
   private finals = new Map<string, TrackedFinalReply>();
   private finalBySentTimestamp = new Map<number, string>();
   private watchdog?: ReturnType<typeof setInterval>;
+  private toolThrottle = new ToolResultForwardThrottle();
+  private toolFlushTimer?: ReturnType<typeof setTimeout>;
+  private lastToolSentAt: number | null = null;
 
   constructor(
     private client: PresageInteractiveClient,
@@ -1060,17 +1144,55 @@ class SignalSendQueue {
     return next;
   }
 
-  sendStatus(message: string, attachmentFilepaths: string[] = []): Promise<void> {
+  sendStatus(
+    message: string,
+    attachmentFilepaths: string[] = [],
+  ): Promise<void> {
     return this.enqueue(async () => {
       await sendSignal(this.client, this.args, message, attachmentFilepaths);
     });
   }
 
   sendWork(message: string, attachmentFilepaths: string[] = []): Promise<void> {
-    return this.sendStatus(message, attachmentFilepaths);
+    if (attachmentFilepaths.length > 0) {
+      return this.sendStatus(message, attachmentFilepaths);
+    }
+    const result = this.toolThrottle.enqueue(message);
+    if (result.message) return this.sendToolSummary(result.message);
+    this.scheduleToolFlush(result.dueInMs);
+    return Promise.resolve();
+  }
+
+  private sendToolSummary(message: string): Promise<void> {
+    return this.enqueue(async () => {
+      await sendSignal(this.client, this.args, message);
+      this.lastToolSentAt = Date.now();
+    });
+  }
+
+  private scheduleToolFlush(dueInMs: number): void {
+    if (this.toolFlushTimer) return;
+    this.toolFlushTimer = setTimeout(() => {
+      this.toolFlushTimer = undefined;
+      const message = this.toolThrottle.flush();
+      if (message) {
+        void this.sendToolSummary(message).catch((error) => {
+          logger.warn("signal_tool_summary_send_error", {
+            error: summarizeErrorForLog(error),
+          });
+        });
+      }
+    }, dueInMs);
+  }
+
+  private dropQueuedToolSummaries(): void {
+    this.toolThrottle.dropQueued();
+    if (this.toolFlushTimer) clearTimeout(this.toolFlushTimer);
+    this.toolFlushTimer = undefined;
   }
 
   sendFinal(message: string): Promise<void> {
+    this.dropQueuedToolSummaries();
     const id = crypto.randomUUID();
     const tracked: TrackedFinalReply = {
       id,
@@ -1093,6 +1215,7 @@ class SignalSendQueue {
       reason,
       attempt: tracked.attempts.length + 1,
     });
+    if (reason === "initial") await this.waitForFinalToolGap();
     const response = await sendSignal(this.client, this.args, tracked.text);
     const sentTimestamp = response.sent_timestamp;
     if (!response.ok || typeof sentTimestamp !== "number") {
@@ -1106,6 +1229,14 @@ class SignalSendQueue {
     this.finalBySentTimestamp.set(sentTimestamp, tracked.id);
   }
 
+  private async waitForFinalToolGap(): Promise<void> {
+    if (this.lastToolSentAt === null) return;
+    const waitMs = FINAL_AFTER_TOOL_SEND_GAP_MS -
+      (Date.now() - this.lastToolSentAt);
+    if (waitMs <= 0) return;
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
   noteReceipt(message: InteractiveIncomingMessage): void {
     const receiptType = (message.receipt_type ?? "").toLowerCase();
     if (receiptType !== "delivery" && receiptType !== "read") return;
@@ -1114,7 +1245,7 @@ class SignalSendQueue {
       if (!id) continue;
       const tracked = this.finals.get(id);
       if (!tracked) continue;
-      if (receiptType === "delivery" || receiptType === "read") {
+      if (shouldConfirmFinalDeliveryReceipt(receiptType)) {
         tracked.delivered = true;
         this.finals.delete(id);
         logger.info("signal_final_delivery_confirmed", {
@@ -1203,7 +1334,9 @@ export function buildCliCommand(
   return `${cd} && ${env} pi --session-dir ./pi-sessions/ --continue`;
 }
 
-export async function latestSessionFileName(cwd: string): Promise<string | null> {
+export async function latestSessionFileName(
+  cwd: string,
+): Promise<string | null> {
   const sessionDir = resolve(cwd, "pi-sessions");
   let latest: { name: string; mtime: number } | null = null;
   try {
@@ -1291,9 +1424,7 @@ function summarizeToolResultForUser(
   const partialText = trace?.partialText?.trim() ?? "";
   const joined = (finalText || partialText).trim();
   if (joined) {
-    const snippet = joined.length > 1200
-      ? `${joined.slice(0, 1200)}\n...[truncated]`
-      : joined;
+    const snippet = truncateForSignalCap(joined, TOOL_RESULT_SIGNAL_CAP);
     return `tool:${tool} ${status}\n${snippet}`;
   }
 
@@ -1769,7 +1900,13 @@ async function transcribeSignalVoiceNote(
   return transcript;
 }
 
-const BRIDGE_COMMANDS = ["/cli", "/compact", "/new", "/cancel", "/help"] as const;
+const BRIDGE_COMMANDS = [
+  "/cli",
+  "/compact",
+  "/new",
+  "/cancel",
+  "/help",
+] as const;
 
 function bridgeCommandListText(): string {
   return `Commands: ${BRIDGE_COMMANDS.join(" ")}`;
@@ -1854,7 +1991,9 @@ async function main() {
         });
         if (activeOp.current?.id !== op.id) return;
         activeOp.current = null;
-        await sendQueue.sendStatus(`Prompt failed: ${errorMessageForSignal(error)}`);
+        await sendQueue.sendStatus(
+          `Prompt failed: ${errorMessageForSignal(error)}`,
+        );
       }
     })();
   }
@@ -1877,7 +2016,9 @@ async function main() {
         });
         if (activeOp.current?.id !== op.id) return;
         activeOp.current = null;
-        await sendQueue.sendStatus(`Compact failed: ${errorMessageForSignal(error)}`);
+        await sendQueue.sendStatus(
+          `Compact failed: ${errorMessageForSignal(error)}`,
+        );
       }
     })();
   }
@@ -1885,7 +2026,9 @@ async function main() {
   while (true) {
     try {
       const response = await signal.waitForOneMessage();
-      if (response.ok && response.details === "no_message" && !response.message) {
+      if (
+        response.ok && response.details === "no_message" && !response.message
+      ) {
         continue;
       }
       if (!response.ok) {
@@ -1965,7 +2108,9 @@ async function main() {
       );
       if (route.type === "cli") {
         if (activeOp.current) {
-          await sendQueue.sendStatus("Cannot hand off while running. Use /cancel first.");
+          await sendQueue.sendStatus(
+            "Cannot hand off while running. Use /cancel first.",
+          );
           continue;
         }
         logger.info("Handling /cli");
@@ -2010,7 +2155,9 @@ async function main() {
           logger.error("steer_error", {
             error: summarizeErrorForLog(error),
           });
-          await sendQueue.sendStatus(`Steer failed: ${errorMessageForSignal(error)}`);
+          await sendQueue.sendStatus(
+            `Steer failed: ${errorMessageForSignal(error)}`,
+          );
         }
         continue;
       }
