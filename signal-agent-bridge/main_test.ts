@@ -9,6 +9,7 @@ import {
   bridgeErrorSignalMessage,
   bridgeHelpText,
   buildCliCommand,
+  buildPiRpcArgs,
   buildPromptStartLogEvent,
   buildRuntimeVersionsEvent,
   buildSignalSendEndEvent,
@@ -24,6 +25,7 @@ import {
   newSessionStatusText,
   piEventErrorSignalMessage,
   planMissingPiAgentConfigCopies,
+  readBridgeActiveSessionFile,
   rewriteSessionModelFallback,
   shouldConfirmFinalDeliveryReceipt,
   shouldTranscribeSignalVoiceNote,
@@ -36,6 +38,7 @@ import {
   ToolResultForwardThrottle,
   traceLoggingEnabled,
   traceLogPath,
+  writeBridgeActiveSessionFile,
 } from "./main.ts";
 
 Deno.test("formatSignalPayload preserves long final replies", () => {
@@ -393,6 +396,48 @@ Deno.test("buildCliCommand shell-quotes unsafe paths", () => {
     command,
     "cd '/repo/with space/signal-agent-bridge' && PI_CODING_AGENT_DIR=.pi/agent pi --session 'pi-sessions/file with '\\'' quote.jsonl'",
   );
+});
+
+Deno.test("buildPiRpcArgs resumes explicit saved session when available", () => {
+  const args = buildPiRpcArgs({
+    cwd: "/repo/signal-agent-bridge",
+    skillPaths: ["./skills"],
+    activeSessionFileName: "active.jsonl",
+  });
+
+  assertEquals(args.includes("--continue"), false);
+  assertEquals(args.includes("--session-dir"), false);
+  assertEquals(args.slice(0, 8), [
+    "run",
+    "-A",
+    "npm:@mariozechner/pi-coding-agent",
+    "--mode",
+    "rpc",
+    "--session",
+    "pi-sessions/active.jsonl",
+    "--extension",
+  ]);
+});
+
+Deno.test("buildPiRpcArgs falls back to continue without saved session", () => {
+  const args = buildPiRpcArgs({
+    cwd: "/repo/signal-agent-bridge",
+    skillPaths: [],
+    activeSessionFileName: null,
+  });
+
+  assertEquals(args.includes("--session-dir"), true);
+  assertEquals(args.includes("./pi-sessions/"), true);
+  assertEquals(args.includes("--continue"), true);
+});
+
+Deno.test("bridge active session file stores only safe jsonl basenames", async () => {
+  const dir = await Deno.makeTempDir();
+  await writeBridgeActiveSessionFile(dir, "session.jsonl");
+  assertEquals(await readBridgeActiveSessionFile(dir), "session.jsonl");
+
+  await writeBridgeActiveSessionFile(dir, "../bad.jsonl");
+  assertEquals(await readBridgeActiveSessionFile(dir), null);
 });
 
 Deno.test("latestSessionFileName returns newest jsonl file", async () => {

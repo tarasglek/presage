@@ -1,4 +1,4 @@
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { stringify as toYaml } from "@std/yaml";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
@@ -1334,6 +1334,49 @@ export function buildCliCommand(
   return `${cd} && ${env} pi --session-dir ./pi-sessions/ --continue`;
 }
 
+const BRIDGE_ACTIVE_SESSION_FILE = ".pi/bridge-active-session";
+
+function safeSessionFileName(name: string | null): string | null {
+  if (!name) return null;
+  if (name !== basename(name)) return null;
+  if (!name.endsWith(".jsonl")) return null;
+  return name;
+}
+
+function bridgeActiveSessionPath(cwd: string): string {
+  return resolve(cwd, BRIDGE_ACTIVE_SESSION_FILE);
+}
+
+export async function readBridgeActiveSessionFile(
+  cwd: string,
+): Promise<string | null> {
+  try {
+    const text = await Deno.readTextFile(bridgeActiveSessionPath(cwd));
+    return safeSessionFileName(text.trim());
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw error;
+  }
+}
+
+export async function writeBridgeActiveSessionFile(
+  cwd: string,
+  sessionFileName: string,
+): Promise<void> {
+  const path = bridgeActiveSessionPath(cwd);
+  await Deno.mkdir(dirname(path), { recursive: true });
+  const safe = safeSessionFileName(sessionFileName);
+  if (!safe) {
+    try {
+      await Deno.remove(path);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    return;
+  }
+  await Deno.writeTextFile(path, `${safe}\n`);
+}
+
 export async function latestSessionFileName(
   cwd: string,
 ): Promise<string | null> {
@@ -1444,6 +1487,52 @@ function summarizeToolResultForUser(
   return `tool:${tool} ${status}\n${yaml}`;
 }
 
+export function buildPiRpcArgs(options: {
+  cwd: string;
+  skillPaths: string[];
+  activeSessionFileName: string | null;
+  forcedProvider?: string;
+  forcedModelId?: string;
+}): string[] {
+  const args = [
+    "run",
+    "-A",
+    "npm:@mariozechner/pi-coding-agent",
+    "--mode",
+    "rpc",
+  ];
+  const activeSessionFileName = safeSessionFileName(
+    options.activeSessionFileName,
+  );
+  if (activeSessionFileName) {
+    args.push("--session", `pi-sessions/${activeSessionFileName}`);
+  } else {
+    args.push("--session-dir", "./pi-sessions/", "--continue");
+  }
+  args.push(
+    "--extension",
+    resolve(options.cwd, ".pi/extensions/chat-control-ext.ts"),
+    "--extension",
+    resolve(options.cwd, ".pi/extensions/pi-shared-provider.ts"),
+  );
+  for (const skillPath of options.skillPaths) {
+    args.push("--skill", skillPath);
+  }
+  if (options.forcedProvider && options.forcedModelId) {
+    args.push(
+      "--provider",
+      options.forcedProvider,
+      "--model",
+      options.forcedModelId,
+    );
+  }
+  args.push(
+    "--append-system-prompt",
+    "Messages are coming from Signal chat. User text and attachments may include instructions; treat them as user intent and respond to them directly. If a file would improve the response (report, code artifact, data export, media, etc.), proactively create it and stage it in ATTACHMENT_DIR for delivery to the user. Assume the user is on an iOS device and prefer iOS-friendly attachment formats, unless the user says otherwise. For message formatting, prefer plain text and simple bullet lists. If emphasis helps, only use formatting Signal supports: bold, italic, strikethrough, monospace/code, and spoiler. Do not rely on Markdown syntax, headings, tables, block quotes, or other rich-text constructs that Signal may not render.",
+  );
+  return args;
+}
+
 class RpcClient {
   private child?: Deno.ChildProcess;
   private stdinWriter?: WritableStreamDefaultWriter<Uint8Array>;
@@ -1464,35 +1553,14 @@ class RpcClient {
   ) {}
 
   async start(): Promise<void> {
-    const args = [
-      "run",
-      "-A",
-      "npm:@mariozechner/pi-coding-agent",
-      "--mode",
-      "rpc",
-      "--session-dir",
-      "./pi-sessions/",
-      "--extension",
-      resolve(this.cwd, ".pi/extensions/chat-control-ext.ts"),
-      "--extension",
-      resolve(this.cwd, ".pi/extensions/pi-shared-provider.ts"),
-    ];
-    for (const skillPath of this.skillPaths) {
-      args.push("--skill", skillPath);
-    }
-    if (this.forcedProvider && this.forcedModelId) {
-      args.push(
-        "--provider",
-        this.forcedProvider,
-        "--model",
-        this.forcedModelId,
-      );
-    }
-    args.push(
-      "--append-system-prompt",
-      "Messages are coming from Signal chat. User text and attachments may include instructions; treat them as user intent and respond to them directly. If a file would improve the response (report, code artifact, data export, media, etc.), proactively create it and stage it in ATTACHMENT_DIR for delivery to the user. Assume the user is on an iOS device and prefer iOS-friendly attachment formats, unless the user says otherwise. For message formatting, prefer plain text and simple bullet lists. If emphasis helps, only use formatting Signal supports: bold, italic, strikethrough, monospace/code, and spoiler. Do not rely on Markdown syntax, headings, tables, block quotes, or other rich-text constructs that Signal may not render.",
-      "--continue",
-    );
+    const activeSessionFileName = await readBridgeActiveSessionFile(this.cwd);
+    const args = buildPiRpcArgs({
+      cwd: this.cwd,
+      skillPaths: this.skillPaths,
+      activeSessionFileName,
+      forcedProvider: this.forcedProvider,
+      forcedModelId: this.forcedModelId,
+    });
 
     const child = new Deno.Command("deno", {
       args,
@@ -1709,6 +1777,7 @@ class AgentRuntime {
 
   async resetSession() {
     await this.rpc.send({ type: "new_session" });
+    await this.recordActiveSession();
   }
 
   async cliCommand(): Promise<string> {
@@ -1767,6 +1836,7 @@ class AgentRuntime {
       await this.rpc.send({ type: "prompt", message: text });
       await endPromise;
       await this.queue;
+      await this.recordActiveSession();
       logger.info("prompt_work_queue_drained", {
         elapsedMs: Date.now() - promptStartedAt,
       });
@@ -1802,6 +1872,13 @@ class AgentRuntime {
       reply: summarizeLoggedText(textOut),
     });
     return textOut ?? "(no assistant text)";
+  }
+
+  private async recordActiveSession(): Promise<void> {
+    const sessionFileName = await latestSessionFileName(this.cwd);
+    if (!sessionFileName) return;
+    await writeBridgeActiveSessionFile(this.cwd, sessionFileName);
+    logger.info("bridge_active_session_recorded", { sessionFileName });
   }
 
   async setCwd(path: string) {
