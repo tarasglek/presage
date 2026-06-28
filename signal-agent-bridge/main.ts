@@ -291,8 +291,8 @@ interface SettingsJson {
   [key: string]: unknown;
 }
 
-async function loadSettings(): Promise<SettingsJson> {
-  const settingsPath = resolve(getGlobalPiAgentDir(), "settings.json");
+async function loadSettings(cwd = Deno.cwd()): Promise<SettingsJson> {
+  const settingsPath = resolve(getBridgePiAgentDir(cwd), "settings.json");
   const content = await Deno.readTextFile(settingsPath);
   return JSON.parse(content) as SettingsJson;
 }
@@ -309,7 +309,10 @@ function parsePiErrorMessageDetail(errorMessage: string): string {
   return errorMessage.trim();
 }
 
-export async function fallbackModelForPiError(errorMessage: string): Promise<
+export async function fallbackModelForPiError(
+  errorMessage: string,
+  cwd = Deno.cwd(),
+): Promise<
   {
     provider: string;
     modelId: string;
@@ -318,7 +321,7 @@ export async function fallbackModelForPiError(errorMessage: string): Promise<
   const normalized = errorMessage.toLowerCase();
   if (!normalized.includes("model is not supported")) return null;
 
-  const settings = await loadSettings();
+  const settings = await loadSettings(cwd);
   const provider = settings.defaultProvider;
   const model = settings.defaultModel;
 
@@ -466,13 +469,23 @@ async function ensureBridgeLocalSettingsJson(
   }
 
   const bridgeInfo = await Deno.lstat(bridgePath);
-  if (!bridgeInfo.isSymlink) return;
+  if (bridgeInfo.isSymlink) {
+    await removePathIfExists(bridgePath);
+    if (globalExists) {
+      await Deno.copyFile(globalPath, bridgePath);
+    } else {
+      await Deno.writeTextFile(bridgePath, "{}\n");
+    }
+    return;
+  }
 
-  await removePathIfExists(bridgePath);
-  if (globalExists) {
-    await Deno.copyFile(globalPath, bridgePath);
-  } else {
-    await Deno.writeTextFile(bridgePath, "{}\n");
+  if (!globalExists) return;
+  const [globalContent, bridgeContent] = await Promise.all([
+    Deno.readTextFile(globalPath),
+    Deno.readTextFile(bridgePath),
+  ]);
+  if (globalContent !== bridgeContent) {
+    await Deno.writeTextFile(bridgePath, globalContent);
   }
 }
 
@@ -1848,7 +1861,7 @@ class AgentRuntime {
     if (this.lastPiEventError) {
       const fallbackModel = hasRetriedFallback
         ? null
-        : await fallbackModelForPiError(this.lastPiEventError);
+        : await fallbackModelForPiError(this.lastPiEventError, this.cwd);
       if (fallbackModel) {
         logger.warn(
           "Retrying prompt with fallback model after unsupported-model error",

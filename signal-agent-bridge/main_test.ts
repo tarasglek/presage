@@ -592,7 +592,7 @@ Deno.test("planMissingPiAgentConfigCopies copies only missing json files", () =>
   );
 });
 
-Deno.test("syncBridgePiAgentConfig symlinks global config entries and preserves local settings.json", async () => {
+Deno.test("syncBridgePiAgentConfig symlinks global entries and refreshes divergent local settings.json", async () => {
   const globalDir = await Deno.makeTempDir();
   const bridgeDir = await Deno.makeTempDir();
 
@@ -627,8 +627,8 @@ Deno.test("syncBridgePiAgentConfig symlinks global config entries and preserves 
   );
   assertEquals(gitTarget, resolve(join(globalDir, "git")));
 
-  const preservedSettings = await Deno.readTextFile(bridgeSettingsPath);
-  assertEquals(preservedSettings, '{"local":true}\n');
+  const refreshedSettings = await Deno.readTextFile(bridgeSettingsPath);
+  assertEquals(refreshedSettings, '{"global":true}\n');
 });
 
 Deno.test("syncBridgePiAgentConfig removes stale bridge-local entries", async () => {
@@ -661,14 +661,23 @@ Deno.test("piEventErrorSignalMessage extracts model error detail for Signal", ()
   );
 });
 
-Deno.test("fallbackModelForPiError selects fallback model from settings for unsupported models", async () => {
+Deno.test("fallbackModelForPiError selects fallback model from bridge-local settings", async () => {
+  const dir = await Deno.makeTempDir();
+  await Deno.mkdir(join(dir, ".pi", "agent"), { recursive: true });
+  await Deno.writeTextFile(
+    join(dir, ".pi", "agent", "settings.json"),
+    JSON.stringify({
+      defaultProvider: "local-provider",
+      defaultModel: "local-model",
+    }),
+  );
+
   const result = await fallbackModelForPiError(
     "The 'gpt-5.3-codex-spark' model is not supported when using Codex with a ChatGPT account.",
+    dir,
   );
-  // Result should not be null when settings file exists and has valid provider/model
-  assertExists(result);
-  assertExists(result?.provider);
-  assertExists(result?.modelId);
+
+  assertEquals(result, { provider: "local-provider", modelId: "local-model" });
 });
 
 Deno.test("fallbackModelForPiError ignores unrelated pi errors", async () => {
