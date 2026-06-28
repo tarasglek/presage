@@ -29,6 +29,7 @@ import {
   rewriteSessionModelFallback,
   shouldConfirmFinalDeliveryReceipt,
   shouldTranscribeSignalVoiceNote,
+  startupRpcCommands,
   summarizeErrorForLog,
   summarizeIncomingForLog,
   summarizeLoggedText,
@@ -102,6 +103,10 @@ Deno.test("ToolResultForwardThrottle drops queued calls before final reply", () 
   throttle.dropQueued();
 
   assertEquals(throttle.flush(61_000), null);
+});
+
+Deno.test("startupRpcCommands does not force Pi steering mode", () => {
+  assertEquals(startupRpcCommands(), []);
 });
 
 Deno.test("summarizeLoggedText returns length metadata without content", () => {

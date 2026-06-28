@@ -64,7 +64,6 @@ type RpcCommand =
   | { id?: string; type: "abort" }
   | { id?: string; type: "new_session" }
   | { id?: string; type: "compact"; customInstructions?: string }
-  | { id?: string; type: "set_steering_mode"; mode: "all" | "one-at-a-time" }
   | { id?: string; type: "get_last_assistant_text" };
 
 type RpcResponse = {
@@ -1692,6 +1691,10 @@ class RpcClient {
   }
 }
 
+export function startupRpcCommands(): RpcCommand[] {
+  return [];
+}
+
 class AgentRuntime {
   private rpc!: RpcClient;
   private cwd: string;
@@ -1725,7 +1728,9 @@ class AgentRuntime {
       this.forcedModelId,
     );
     await this.rpc.start();
-    await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
+    for (const command of startupRpcCommands()) {
+      await this.rpc.send(command);
+    }
   }
 
   private handleRpcEvent(event: RpcEvent): void {
@@ -1959,7 +1964,9 @@ class AgentRuntime {
       this.forcedModelId,
     );
     await this.rpc.start();
-    await this.rpc.send({ type: "set_steering_mode", mode: "one-at-a-time" });
+    for (const command of startupRpcCommands()) {
+      await this.rpc.send(command);
+    }
   }
 
   getCwd() {
