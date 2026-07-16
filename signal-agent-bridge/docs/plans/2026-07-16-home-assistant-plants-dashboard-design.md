@@ -25,9 +25,9 @@ The dashboard uses one gauge card per plant in a responsive masonry/grid view. E
 
 Each gauge spans 0–100% and uses entity-specific severity thresholds:
 
-- Red from 0% up to the lower target bound: too dry.
-- Green from the lower target bound up to the upper target bound: within target.
-- Blue from the upper target bound to 100%: too wet.
+- Red below the lower target bound: too dry.
+- Green from the lower through upper target bound, inclusive: within target.
+- Blue above the upper target bound: too wet.
 
 The two plants with a single 50% reference use the user-approved 45–55% target range.
 

@@ -40,14 +40,14 @@ Send a `lovelace/dashboards/create` command with title `Plants`, URL path `plant
 
 Save one view containing these gauge cards:
 
-- `sensor.gw1200a_soil_moisture_1`: red 0, green 24, blue 40
-- `sensor.gw1200a_soil_moisture_2`: red 0, green 24, blue 40
-- `sensor.plants_soil_moisture_3`: red 0, green 45, blue 55
-- `sensor.plants_soil_moisture_4`: red 0, green 45, blue 55
-- `sensor.plants_soil_moisture_5`: red 0, green 10, blue 20
-- `sensor.plants_soil_moisture_6`: red 0, green 10, blue 20
-- `sensor.plants_soil_moisture_7`: red 0, green 10, blue 20
-- `sensor.plants_soil_moisture_8`: red 0, green 5, blue 10
+- `sensor.gw1200a_soil_moisture_1`: red 0, green 24, blue 41
+- `sensor.gw1200a_soil_moisture_2`: red 0, green 24, blue 41
+- `sensor.plants_soil_moisture_3`: red 0, green 45, blue 56
+- `sensor.plants_soil_moisture_4`: red 0, green 45, blue 56
+- `sensor.plants_soil_moisture_5`: red 0, green 10, blue 21
+- `sensor.plants_soil_moisture_6`: red 0, green 10, blue 21
+- `sensor.plants_soil_moisture_7`: red 0, green 10, blue 21
+- `sensor.plants_soil_moisture_8`: red 0, green 5, blue 11
 
 Each gauge has a 0–100 range and uses its concise plant/location name as the card title.
 
