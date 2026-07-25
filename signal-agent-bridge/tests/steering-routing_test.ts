@@ -1,29 +1,24 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { chooseBridgeRoute } from "../main.ts";
 
-Deno.test("idle messages start prompts", () => {
-  assertEquals(chooseBridgeRoute("hello", false), { type: "prompt" });
+Deno.test("normal messages always use the prompt path", () => {
+  assertEquals(chooseBridgeRoute("hello"), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("stop and inspect logs"), { type: "prompt" });
 });
 
-Deno.test("active messages steer", () => {
-  assertEquals(chooseBridgeRoute("stop and inspect logs", true), {
-    type: "steer",
-  });
-});
-
-Deno.test("only /new and /cancel are runtime commands", () => {
-  assertEquals(chooseBridgeRoute("/new", true), { type: "new" });
-  assertEquals(chooseBridgeRoute("/cancel", true), { type: "cancel" });
-  assertEquals(chooseBridgeRoute("/compact", false), {
+Deno.test("only bridge control commands bypass the prompt path", () => {
+  assertEquals(chooseBridgeRoute("/new"), { type: "new" });
+  assertEquals(chooseBridgeRoute("/cancel"), { type: "cancel" });
+  assertEquals(chooseBridgeRoute("/compact"), {
     type: "compact",
     customInstructions: undefined,
   });
-  assertEquals(chooseBridgeRoute("/compact focus on bridge", false), {
+  assertEquals(chooseBridgeRoute("/compact focus on bridge"), {
     type: "compact",
     customInstructions: "focus on bridge",
   });
-  assertEquals(chooseBridgeRoute("/abort", true), { type: "steer" });
-  assertEquals(chooseBridgeRoute("/cd /tmp", false), { type: "prompt" });
-  assertEquals(chooseBridgeRoute("/pwd", false), { type: "prompt" });
-  assertEquals(chooseBridgeRoute("/ls", false), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("/abort"), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("/cd /tmp"), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("/pwd"), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("/ls"), { type: "prompt" });
 });

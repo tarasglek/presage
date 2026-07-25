@@ -1,4 +1,4 @@
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { stringify as toYaml } from "@std/yaml";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
@@ -59,11 +59,17 @@ type InteractiveResponse = {
 };
 
 type RpcCommand =
-  | { id?: string; type: "prompt"; message: string }
+  | {
+    id?: string;
+    type: "prompt";
+    message: string;
+    streamingBehavior?: "steer" | "followUp";
+  }
   | { id?: string; type: "steer"; message: string }
   | { id?: string; type: "abort" }
   | { id?: string; type: "new_session" }
   | { id?: string; type: "compact"; customInstructions?: string }
+  | { id?: string; type: "get_state" }
   | { id?: string; type: "get_last_assistant_text" };
 
 type RpcResponse = {
@@ -86,6 +92,10 @@ type RpcEventMessage = {
 
 type RpcEvent = {
   type: string;
+  reason?: string;
+  willRetry?: boolean;
+  aborted?: boolean;
+  errorMessage?: string;
   toolCallId?: string;
   toolName?: string;
   args?: Record<string, unknown>;
@@ -284,18 +294,6 @@ function parseLogLevel(value: string | undefined): LogLevel {
   return "info";
 }
 
-interface SettingsJson {
-  defaultProvider?: string;
-  defaultModel?: string;
-  [key: string]: unknown;
-}
-
-async function loadSettings(cwd = Deno.cwd()): Promise<SettingsJson> {
-  const settingsPath = resolve(getBridgePiAgentDir(cwd), "settings.json");
-  const content = await Deno.readTextFile(settingsPath);
-  return JSON.parse(content) as SettingsJson;
-}
-
 function parsePiErrorMessageDetail(errorMessage: string): string {
   try {
     const parsed = JSON.parse(errorMessage) as { detail?: unknown };
@@ -306,48 +304,6 @@ function parsePiErrorMessageDetail(errorMessage: string): string {
     // fall through to raw error message
   }
   return errorMessage.trim();
-}
-
-export async function fallbackModelForPiError(
-  errorMessage: string,
-  cwd = Deno.cwd(),
-): Promise<
-  {
-    provider: string;
-    modelId: string;
-  } | null
-> {
-  const normalized = errorMessage.toLowerCase();
-  if (!normalized.includes("model is not supported")) return null;
-
-  const settings = await loadSettings(cwd);
-  const provider = settings.defaultProvider;
-  const model = settings.defaultModel;
-
-  if (!provider || !model) return null;
-
-  return { provider, modelId: model };
-}
-
-export function rewriteSessionModelFallback(
-  sessionText: string,
-  fromProvider: string,
-  fromModelId: string,
-  fallbackModel: { provider: string; modelId: string },
-): string {
-  return sessionText
-    .replaceAll(
-      `"provider":"${fromProvider}"`,
-      `"provider":"${fallbackModel.provider}"`,
-    )
-    .replaceAll(
-      `"modelId":"${fromModelId}"`,
-      `"modelId":"${fallbackModel.modelId}"`,
-    )
-    .replaceAll(
-      `"model":"${fromModelId}"`,
-      `"model":"${fallbackModel.modelId}"`,
-    );
 }
 
 export function piEventErrorSignalMessage(event: RpcEvent): string | null {
@@ -362,211 +318,12 @@ export function piEventErrorSignalMessage(event: RpcEvent): string | null {
   return parsePiErrorMessageDetail(rawError);
 }
 
-export function filterPiAgentConfigFiles(paths: string[]): string[] {
-  return paths.filter((path) => path.toLowerCase().endsWith(".json"));
-}
-
-export function planMissingPiAgentConfigCopies(
-  sourceFileNames: string[],
-  existingTargetFileNames: Set<string>,
-): string[] {
-  return sourceFileNames
-    .filter((name) => name.toLowerCase().endsWith(".json"))
-    .filter((name) => !existingTargetFileNames.has(name))
-    .sort();
-}
-
 function getHomeDir(): string {
   return Deno.env.get("HOME") ?? "~";
 }
 
 function getGlobalPiAgentDir(): string {
   return resolve(getHomeDir(), ".pi/agent");
-}
-
-function getBridgePiAgentDir(cwd: string): string {
-  return resolve(cwd, ".pi/agent");
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await Deno.lstat(path);
-    return true;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
-    throw error;
-  }
-}
-
-async function removePathIfExists(path: string): Promise<void> {
-  try {
-    const info = await Deno.lstat(path);
-    if (info.isSymlink) {
-      await Deno.remove(path);
-      return;
-    }
-    if (info.isDirectory) {
-      await Deno.remove(path, { recursive: true });
-      return;
-    }
-    await Deno.remove(path);
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return;
-    throw error;
-  }
-}
-
-async function isSymlinkTo(path: string, target: string): Promise<boolean> {
-  try {
-    const info = await Deno.lstat(path);
-    if (!info.isSymlink) return false;
-    const linkTarget = await Deno.readLink(path);
-    const resolvedTarget = resolve(dirname(path), linkTarget);
-    return resolve(target) === resolvedTarget;
-  } catch {
-    return false;
-  }
-}
-
-async function getEntryIsDirectory(path: string): Promise<boolean> {
-  try {
-    return (await Deno.stat(path)).isDirectory;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) {
-      return false;
-    }
-    const info = await Deno.lstat(path);
-    return info.isDirectory;
-  }
-}
-
-async function createSymlink(
-  target: string,
-  path: string,
-  isDir: boolean,
-): Promise<void> {
-  const type = Deno.build.os === "windows"
-    ? isDir ? "junction" : "file"
-    : isDir
-    ? "dir"
-    : "file";
-  await Deno.symlink(target, path, { type });
-}
-
-async function ensureBridgeLocalSettingsJson(
-  globalPath: string,
-  bridgePath: string,
-): Promise<void> {
-  const globalExists = await pathExists(globalPath);
-  const bridgeExists = await pathExists(bridgePath);
-
-  if (!bridgeExists) {
-    if (globalExists) {
-      await Deno.copyFile(globalPath, bridgePath);
-    }
-    return;
-  }
-
-  const bridgeInfo = await Deno.lstat(bridgePath);
-  if (bridgeInfo.isSymlink) {
-    await removePathIfExists(bridgePath);
-    if (globalExists) {
-      await Deno.copyFile(globalPath, bridgePath);
-    } else {
-      await Deno.writeTextFile(bridgePath, "{}\n");
-    }
-    return;
-  }
-
-  if (!globalExists) return;
-  const [globalContent, bridgeContent] = await Promise.all([
-    Deno.readTextFile(globalPath),
-    Deno.readTextFile(bridgePath),
-  ]);
-  if (globalContent !== bridgeContent) {
-    await Deno.writeTextFile(bridgePath, globalContent);
-  }
-}
-
-export async function syncBridgePiAgentConfig(
-  globalAgentDir: string,
-  bridgePiAgentDir: string,
-): Promise<void> {
-  const globalEntries: Array<{ name: string; isDirectory: boolean }> = [];
-  for await (const entry of Deno.readDir(globalAgentDir)) {
-    const globalPath = join(globalAgentDir, entry.name);
-    const isDirectory = await getEntryIsDirectory(globalPath);
-    globalEntries.push({ name: entry.name, isDirectory });
-  }
-
-  const globalNames = new Set(globalEntries.map((entry) => entry.name));
-  const existingTargetNames = new Set<string>();
-
-  for await (const entry of Deno.readDir(bridgePiAgentDir)) {
-    existingTargetNames.add(entry.name);
-  }
-
-  for (const name of existingTargetNames) {
-    if (globalNames.has(name)) continue;
-    if (name === "settings.json") continue;
-    const path = join(bridgePiAgentDir, name);
-    await removePathIfExists(path);
-    logger.info("Removed stale bridge-local Pi config entry", {
-      name,
-      path,
-    });
-  }
-
-  for (const { name, isDirectory } of globalEntries) {
-    const globalPath = join(globalAgentDir, name);
-    const bridgePath = join(bridgePiAgentDir, name);
-
-    if (name === "settings.json") {
-      await ensureBridgeLocalSettingsJson(globalPath, bridgePath);
-      continue;
-    }
-
-    const bridgeExists = await pathExists(bridgePath);
-    if (bridgeExists && (await isSymlinkTo(bridgePath, globalPath))) {
-      continue;
-    }
-
-    if (bridgeExists) {
-      await removePathIfExists(bridgePath);
-    }
-
-    await createSymlink(globalPath, bridgePath, isDirectory);
-    logger.info("Symlinked bridge-local Pi config entry", {
-      from: globalPath,
-      to: bridgePath,
-    });
-  }
-}
-
-async function ensureBridgePiAgentConfig(cwd: string): Promise<string> {
-  const globalAgentDir = getGlobalPiAgentDir();
-  const bridgePiAgentDir = getBridgePiAgentDir(cwd);
-  await Deno.mkdir(bridgePiAgentDir, { recursive: true });
-
-  logger.info("Prepared bridge-local Pi agent config dir", {
-    bridgePiAgentDir,
-    globalAgentDir,
-  });
-
-  try {
-    await syncBridgePiAgentConfig(globalAgentDir, bridgePiAgentDir);
-  } catch (error) {
-    logger.warn(
-      "Failed syncing global Pi agent config into bridge-local config dir",
-      {
-        globalAgentDir,
-        bridgePiAgentDir,
-        error: error instanceof Error ? error.message : String(error),
-      },
-    );
-  }
-
-  return bridgePiAgentDir;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -628,9 +385,15 @@ async function run(
   return { code: status.code, stdout, stderr };
 }
 
-class PresageInteractiveClient {
+type PresageInteractiveClientOptions = {
+  spawn?: (presagePath: string) => Deno.ChildProcess;
+};
+
+export class PresageInteractiveClient {
   private child?: Deno.ChildProcess;
   private stdinWriter?: WritableStreamDefaultWriter<Uint8Array>;
+  private startPromise?: Promise<void>;
+  private generation = 0;
   private pending: Array<
     {
       resolve: (value: InteractiveResponse) => void;
@@ -638,48 +401,83 @@ class PresageInteractiveClient {
     }
   > = [];
 
-  constructor(private presagePath: string) {}
+  constructor(
+    private presagePath: string,
+    private options: PresageInteractiveClientOptions = {},
+  ) {}
 
   async start(): Promise<void> {
+    if (this.stdinWriter) return;
+    if (this.startPromise) return await this.startPromise;
+
+    this.startPromise = this.startFreshProcess();
+    try {
+      await this.startPromise;
+    } finally {
+      this.startPromise = undefined;
+    }
+  }
+
+  private async startFreshProcess(): Promise<void> {
     logOperatorEvent("info", "presage_client_start", {
       presagePath: this.presagePath,
     });
-    const child = new Deno.Command(this.presagePath, {
-      args: ["interactive"],
-      stdin: "piped",
-      stdout: "piped",
-      stderr: "inherit",
-    }).spawn();
+    const child = this.options.spawn
+      ? this.options.spawn(this.presagePath)
+      : new Deno.Command(this.presagePath, {
+        args: ["interactive"],
+        stdin: "piped",
+        stdout: "piped",
+        stderr: "inherit",
+      }).spawn();
 
+    const generation = ++this.generation;
     this.child = child;
     this.stdinWriter = child.stdin.getWriter();
     this.readLines(child.stdout, (line) => this.handleStdoutLine(line));
 
     (async () => {
       const status = await child.status;
+      if (this.generation !== generation) return;
       const err = new Error(
         `presage interactive exited with code ${status.code}`,
       );
-      while (this.pending.length > 0) this.pending.shift()!.reject(err);
+      logger.warn("presage_client_exit", { code: status.code });
+      this.rejectPending(err);
       this.child = undefined;
       this.stdinWriter = undefined;
     })();
   }
 
+  async restart(): Promise<void> {
+    await this.stop();
+    await this.start();
+  }
+
   async stop(): Promise<void> {
     logger.info("Stopping presage interactive client");
+    ++this.generation;
+    const child = this.child;
+    const writer = this.stdinWriter;
+    this.child = undefined;
+    this.stdinWriter = undefined;
+    this.rejectPending(new Error("presage interactive stopped"));
     try {
-      this.child?.kill("SIGTERM");
+      child?.kill("SIGTERM");
     } catch {
       // ignore
     }
-    if (this.stdinWriter) {
+    if (writer) {
       try {
-        await this.stdinWriter.close();
+        await writer.close();
       } catch {
         // ignore
       }
     }
+  }
+
+  private rejectPending(error: Error): void {
+    while (this.pending.length > 0) this.pending.shift()!.reject(error);
   }
 
   private async readLines(
@@ -730,7 +528,8 @@ class PresageInteractiveClient {
   private async command(
     payload: Record<string, unknown>,
   ): Promise<InteractiveResponse> {
-    if (!this.stdinWriter) throw new Error("interactive stdin not available");
+    await this.start();
+    if (!this.stdinWriter) throw new Error("presage interactive unavailable");
     const line = `${JSON.stringify(payload)}\n`;
     const responsePromise = new Promise<InteractiveResponse>(
       (resolve, reject) => {
@@ -952,22 +751,29 @@ async function listOutboxFiles(attachmentDir: string): Promise<string[]> {
   return files;
 }
 
-async function drainAttachmentOutbox(
-  client: PresageInteractiveClient,
-  args: Args,
+export async function drainAttachmentOutbox(
+  client: {
+    send(
+      recipientServiceId: string,
+      message: string,
+      attachmentFilepaths: string[],
+    ): Promise<InteractiveResponse>;
+  },
+  recipientServiceId: string,
+  attachmentDir: string,
 ): Promise<void> {
-  const files = await listOutboxFiles(args.attachmentDir);
-  if (files.length === 0) return;
-
-  const response = await client.send(args.uuid, "", files);
-  if (!response.ok) {
-    logger.warn("Failed sending outbox attachments", { files, response });
-    return;
-  }
+  const files = await listOutboxFiles(attachmentDir);
+  const sent: string[] = [];
 
   for (const file of files) {
+    const response = await client.send(recipientServiceId, "", [file]);
+    if (!response.ok) {
+      logger.warn("Failed sending outbox attachment", { file, response });
+      return;
+    }
     try {
       await Deno.remove(file);
+      sent.push(file);
     } catch (error) {
       logger.warn("Failed removing sent outbox attachment", {
         file,
@@ -976,7 +782,9 @@ async function drainAttachmentOutbox(
     }
   }
 
-  logger.info("Sent outbox attachments", { count: files.length, files });
+  if (sent.length > 0) {
+    logger.info("Sent outbox attachments", { count: sent.length, files: sent });
+  }
 }
 
 export function formatSignalPayload(message: string): string {
@@ -986,6 +794,14 @@ export function formatSignalPayload(message: string): string {
 const TOOL_RESULT_SIGNAL_CAP = 600;
 const TOOL_RESULT_SEND_INTERVAL_MS = 60_000;
 const FINAL_AFTER_TOOL_SEND_GAP_MS = 30_000;
+
+export function finalThrottleWaitMs(
+  lastResetAt: number | null,
+  now = Date.now(),
+): number {
+  if (lastResetAt === null) return 0;
+  return Math.max(0, FINAL_AFTER_TOOL_SEND_GAP_MS - (now - lastResetAt));
+}
 
 function truncateForSignalCap(text: string, cap: number): string {
   if (cap <= 0) return "";
@@ -1083,7 +899,7 @@ async function sendSignal(
     });
   }
 
-  await drainAttachmentOutbox(client, args);
+  await drainAttachmentOutbox(client, args.uuid, args.attachmentDir);
   return response;
 }
 
@@ -1137,7 +953,7 @@ class SignalSendQueue {
   private watchdog?: ReturnType<typeof setInterval>;
   private toolThrottle = new ToolResultForwardThrottle();
   private toolFlushTimer?: ReturnType<typeof setTimeout>;
-  private lastToolSentAt: number | null = null;
+  private finalThrottleResetAt: number | null = null;
 
   constructor(
     private client: PresageInteractiveClient,
@@ -1148,6 +964,10 @@ class SignalSendQueue {
 
   setClient(client: PresageInteractiveClient): void {
     this.client = client;
+  }
+
+  resetFinalThrottle(now = Date.now()): void {
+    this.finalThrottleResetAt = now;
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -1178,7 +998,7 @@ class SignalSendQueue {
   private sendToolSummary(message: string): Promise<void> {
     return this.enqueue(async () => {
       await sendSignal(this.client, this.args, message);
-      this.lastToolSentAt = Date.now();
+      this.resetFinalThrottle();
     });
   }
 
@@ -1242,11 +1062,11 @@ class SignalSendQueue {
   }
 
   private async waitForFinalToolGap(): Promise<void> {
-    if (this.lastToolSentAt === null) return;
-    const waitMs = FINAL_AFTER_TOOL_SEND_GAP_MS -
-      (Date.now() - this.lastToolSentAt);
-    if (waitMs <= 0) return;
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    while (true) {
+      const waitMs = finalThrottleWaitMs(this.finalThrottleResetAt);
+      if (waitMs <= 0) return;
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
   }
 
   noteReceipt(message: InteractiveIncomingMessage): void {
@@ -1335,83 +1155,11 @@ function shellQuote(value: string): string {
 }
 
 export function buildCliCommand(
-  options: { cwd: string; sessionFileName: string | null },
+  options: { cwd: string; sessionPath: string },
 ): string {
-  const cd = `cd ${shellQuote(options.cwd)}`;
-  const env = "PI_CODING_AGENT_DIR=.pi/agent";
-  if (options.sessionFileName) {
-    const sessionPath = `pi-sessions/${options.sessionFileName}`;
-    return `${cd} && ${env} pi --session ${shellQuote(sessionPath)}`;
-  }
-  return `${cd} && ${env} pi --session-dir ./pi-sessions/ --continue`;
-}
-
-const BRIDGE_ACTIVE_SESSION_FILE = ".pi/bridge-active-session";
-
-function safeSessionFileName(name: string | null): string | null {
-  if (!name) return null;
-  if (name !== basename(name)) return null;
-  if (!name.endsWith(".jsonl")) return null;
-  return name;
-}
-
-function bridgeActiveSessionPath(cwd: string): string {
-  return resolve(cwd, BRIDGE_ACTIVE_SESSION_FILE);
-}
-
-export async function readBridgeActiveSessionFile(
-  cwd: string,
-): Promise<string | null> {
-  try {
-    const text = await Deno.readTextFile(bridgeActiveSessionPath(cwd));
-    return safeSessionFileName(text.trim());
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return null;
-    throw error;
-  }
-}
-
-export async function writeBridgeActiveSessionFile(
-  cwd: string,
-  sessionFileName: string,
-): Promise<void> {
-  const path = bridgeActiveSessionPath(cwd);
-  await Deno.mkdir(dirname(path), { recursive: true });
-  const safe = safeSessionFileName(sessionFileName);
-  if (!safe) {
-    try {
-      await Deno.remove(path);
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
-    }
-    return;
-  }
-  await Deno.writeTextFile(path, `${safe}\n`);
-}
-
-export async function latestSessionFileName(
-  cwd: string,
-): Promise<string | null> {
-  const sessionDir = resolve(cwd, "pi-sessions");
-  let latest: { name: string; mtime: number } | null = null;
-  try {
-    for await (const entry of Deno.readDir(sessionDir)) {
-      if (!entry.isFile || !entry.name.endsWith(".jsonl")) continue;
-      const path = join(sessionDir, entry.name);
-      const stat = await Deno.stat(path);
-      const mtime = stat.mtime?.getTime() ?? 0;
-      if (!latest || mtime > latest.mtime) {
-        latest = { name: entry.name, mtime };
-      }
-    }
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return null;
-    logger.warn("cli_session_discovery_error", {
-      error: summarizeErrorForLog(error),
-    });
-    return null;
-  }
-  return latest?.name ?? null;
+  return `cd ${shellQuote(options.cwd)} && pi --session ${
+    shellQuote(options.sessionPath)
+  }`;
 }
 
 export function cliNewSessionStatusText(): string {
@@ -1424,13 +1172,17 @@ export type BridgeRoute =
   | { type: "cancel" }
   | { type: "cli" }
   | { type: "compact"; customInstructions?: string }
-  | { type: "prompt" }
-  | { type: "steer" };
+  | { type: "prompt" };
 
-export function chooseBridgeRoute(
-  text: string,
-  hasActivePrompt: boolean,
-): BridgeRoute {
+export function buildSteeringPromptCommand(text: string): RpcCommand {
+  return { type: "prompt", message: text, streamingBehavior: "steer" };
+}
+
+export function isPromptSettlementEvent(event: Pick<RpcEvent, "type">): boolean {
+  return event.type === "agent_settled";
+}
+
+export function chooseBridgeRoute(text: string): BridgeRoute {
   const trimmed = text.trim();
   if (trimmed === "/h" || trimmed === "/help") return { type: "help" };
   if (trimmed === "/new") return { type: "new" };
@@ -1445,7 +1197,7 @@ export function chooseBridgeRoute(
       customInstructions: trimmed.slice("/compact ".length).trim() || undefined,
     };
   }
-  return hasActivePrompt ? { type: "steer" } : { type: "prompt" };
+  return { type: "prompt" };
 }
 
 type ToolTrace = {
@@ -1502,41 +1254,14 @@ function summarizeToolResultForUser(
 export function buildPiRpcArgs(options: {
   cwd: string;
   skillPaths: string[];
-  activeSessionFileName: string | null;
-  forcedProvider?: string;
-  forcedModelId?: string;
 }): string[] {
-  const args = [
-    "run",
-    "-A",
-    "npm:@mariozechner/pi-coding-agent",
-    "--mode",
-    "rpc",
-  ];
-  const activeSessionFileName = safeSessionFileName(
-    options.activeSessionFileName,
-  );
-  if (activeSessionFileName) {
-    args.push("--session", `pi-sessions/${activeSessionFileName}`);
-  } else {
-    args.push("--session-dir", "./pi-sessions/", "--continue");
-  }
+  const args = ["--mode", "rpc", "--continue"];
   args.push(
     "--extension",
     resolve(options.cwd, ".pi/extensions/chat-control-ext.ts"),
-    "--extension",
-    resolve(options.cwd, ".pi/extensions/pi-shared-provider.ts"),
   );
   for (const skillPath of options.skillPaths) {
     args.push("--skill", skillPath);
-  }
-  if (options.forcedProvider && options.forcedModelId) {
-    args.push(
-      "--provider",
-      options.forcedProvider,
-      "--model",
-      options.forcedModelId,
-    );
   }
   args.push(
     "--append-system-prompt",
@@ -1545,7 +1270,33 @@ export function buildPiRpcArgs(options: {
   return args;
 }
 
-class RpcClient {
+export function buildPiSpawnSpec(options: {
+  args: string[];
+  cwd: string;
+  attachmentDir: string;
+}): { command: string; options: Deno.CommandOptions } {
+  return {
+    command: "pi",
+    options: {
+      args: options.args,
+      cwd: options.cwd,
+      env: {
+        NO_COLOR: "1",
+        ATTACHMENT_DIR: options.attachmentDir,
+      },
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "inherit",
+    },
+  };
+}
+
+type RpcClientOptions = {
+  spawn?: () => Deno.ChildProcess;
+  fatalExit?: (code: number) => void;
+};
+
+export class RpcClient {
   private child?: Deno.ChildProcess;
   private stdinWriter?: WritableStreamDefaultWriter<Uint8Array>;
   private pending = new Map<
@@ -1553,40 +1304,30 @@ class RpcClient {
     { resolve: (r: RpcResponse) => void; reject: (e: Error) => void }
   >();
   private seq = 0;
+  private generation = 0;
 
   constructor(
     private cwd: string,
     private onEvent: (event: RpcEvent) => void,
     private skillPaths: string[],
     private attachmentDir: string,
-    private piAgentDir: string,
-    private forcedProvider?: string,
-    private forcedModelId?: string,
+    private options: RpcClientOptions = {},
   ) {}
 
   async start(): Promise<void> {
-    const activeSessionFileName = await readBridgeActiveSessionFile(this.cwd);
     const args = buildPiRpcArgs({
       cwd: this.cwd,
       skillPaths: this.skillPaths,
-      activeSessionFileName,
-      forcedProvider: this.forcedProvider,
-      forcedModelId: this.forcedModelId,
     });
-
-    const child = new Deno.Command("deno", {
+    const spec = buildPiSpawnSpec({
       args,
       cwd: this.cwd,
-      env: {
-        ...Deno.env.toObject(),
-        NO_COLOR: "1",
-        ATTACHMENT_DIR: this.attachmentDir,
-        PI_CODING_AGENT_DIR: this.piAgentDir,
-      },
-      stdin: "piped",
-      stdout: "piped",
-      stderr: "inherit",
-    }).spawn();
+      attachmentDir: this.attachmentDir,
+    });
+    const child = this.options.spawn
+      ? this.options.spawn()
+      : new Deno.Command(spec.command, spec.options).spawn();
+    const generation = ++this.generation;
 
     this.child = child;
     this.stdinWriter = child.stdin.getWriter();
@@ -1594,17 +1335,22 @@ class RpcClient {
 
     (async () => {
       const status = await child.status;
-      if (status.code !== 0) {
-        logger.error("bridge_error", {
-          source: "pi_rpc_process_exit",
-          code: status.code,
-        });
-      }
+      if (generation !== this.generation) return;
+
+      logger.error("bridge_error", {
+        source: "pi_rpc_process_exit",
+        code: status.code,
+      });
       const err = new Error(`pi rpc process exited with code ${status.code}`);
       for (const { reject } of this.pending.values()) reject(err);
       this.pending.clear();
       this.child = undefined;
       this.stdinWriter = undefined;
+
+      const fatalExit = this.options.fatalExit ?? ((code: number) => {
+        Deno.exit(code === 0 ? 1 : code);
+      });
+      fatalExit(status.code);
     })();
   }
 
@@ -1615,14 +1361,23 @@ class RpcClient {
   }
 
   async stop(): Promise<void> {
+    ++this.generation;
+    const child = this.child;
+    const writer = this.stdinWriter;
+    this.child = undefined;
+    this.stdinWriter = undefined;
+    const err = new Error("pi rpc process stopped");
+    for (const { reject } of this.pending.values()) reject(err);
+    this.pending.clear();
+
     try {
-      this.child?.kill("SIGTERM");
+      child?.kill("SIGTERM");
     } catch {
       // ignore
     }
-    if (this.stdinWriter) {
+    if (writer) {
       try {
-        await this.stdinWriter.close();
+        await writer.close();
       } catch {
         // ignore
       }
@@ -1698,9 +1453,6 @@ export function startupRpcCommands(): RpcCommand[] {
 class AgentRuntime {
   private rpc!: RpcClient;
   private cwd: string;
-  private piAgentDir!: string;
-  private forcedProvider?: string;
-  private forcedModelId?: string;
   private isStreaming = false;
   private onWorkLine?: (line: string) => Promise<void>;
   private queue = Promise.resolve();
@@ -1717,15 +1469,11 @@ class AgentRuntime {
   }
 
   async init() {
-    this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd);
     this.rpc = new RpcClient(
       this.cwd,
       (event) => this.handleRpcEvent(event),
       this.skillPaths,
       this.attachmentDir,
-      this.piAgentDir,
-      this.forcedProvider,
-      this.forcedModelId,
     );
     await this.rpc.start();
     for (const command of startupRpcCommands()) {
@@ -1740,14 +1488,30 @@ class AgentRuntime {
     }
     const piError = piEventErrorSignalMessage(event);
     if (piError) this.lastPiEventError = piError;
+    if (event.type === "compaction_start") {
+      logger.info("pi_compaction_start", { reason: event.reason ?? null });
+    } else if (event.type === "compaction_end") {
+      logger.info("pi_compaction_end", {
+        reason: event.reason ?? null,
+        willRetry: event.willRetry === true,
+        aborted: event.aborted === true,
+        error: event.errorMessage ?? null,
+      });
+    }
     if (event.type === "agent_end") {
-      this.isStreaming = false;
       if (this.lastPiEventError) {
         logger.warn("pi_agent_end_error", {
           error: this.lastPiEventError,
         });
       }
       logOperatorEvent("info", "prompt_agent_end", {
+        hadError: Boolean(this.lastPiEventError),
+      });
+      return;
+    }
+    if (isPromptSettlementEvent(event)) {
+      this.isStreaming = false;
+      logOperatorEvent("info", "prompt_agent_settled", {
         hadError: Boolean(this.lastPiEventError),
       });
       this.awaitAgentEnd?.resolve();
@@ -1795,14 +1559,15 @@ class AgentRuntime {
 
   async resetSession() {
     await this.rpc.send({ type: "new_session" });
-    await this.recordActiveSession();
   }
 
   async cliCommand(): Promise<string> {
-    return buildCliCommand({
-      cwd: this.cwd,
-      sessionFileName: await latestSessionFileName(this.cwd),
-    });
+    const state = await this.rpc.send({ type: "get_state" });
+    const sessionPath = state.data?.sessionFile;
+    if (typeof sessionPath !== "string") {
+      throw new Error("Pi did not return a session file");
+    }
+    return buildCliCommand({ cwd: this.cwd, sessionPath });
   }
 
   async compact(customInstructions?: string): Promise<string> {
@@ -1821,20 +1586,12 @@ class AgentRuntime {
   }
 
   async steer(text: string) {
-    await this.rpc.send({ type: "steer", message: text });
+    await this.rpc.send(buildSteeringPromptCommand(text));
   }
 
   async prompt(
     text: string,
     onWorkEvent?: (line: string) => Promise<void>,
-  ): Promise<string> {
-    return await this.promptWithFallback(text, onWorkEvent, false);
-  }
-
-  private async promptWithFallback(
-    text: string,
-    onWorkEvent: ((line: string) => Promise<void>) | undefined,
-    hasRetriedFallback: boolean,
   ): Promise<string> {
     this.onWorkLine = onWorkEvent;
     this.queue = Promise.resolve();
@@ -1842,7 +1599,6 @@ class AgentRuntime {
     const promptStartEvent = buildPromptStartLogEvent(text);
     logger.info(promptStartEvent.event, {
       text: promptStartEvent.text,
-      hasRetriedFallback,
       hasWorkEventHandler: Boolean(onWorkEvent),
     });
 
@@ -1851,10 +1607,9 @@ class AgentRuntime {
     });
 
     try {
-      await this.rpc.send({ type: "prompt", message: text });
+      await this.rpc.send(buildSteeringPromptCommand(text));
       await endPromise;
       await this.queue;
-      await this.recordActiveSession();
       logger.info("prompt_work_queue_drained", {
         elapsedMs: Date.now() - promptStartedAt,
       });
@@ -1863,25 +1618,7 @@ class AgentRuntime {
       this.awaitAgentEnd = undefined;
     }
 
-    if (this.lastPiEventError) {
-      const fallbackModel = hasRetriedFallback
-        ? null
-        : await fallbackModelForPiError(this.lastPiEventError, this.cwd);
-      if (fallbackModel) {
-        logger.warn(
-          "Retrying prompt with fallback model after unsupported-model error",
-          {
-            fromError: this.lastPiEventError,
-            provider: fallbackModel.provider,
-            modelId: fallbackModel.modelId,
-          },
-        );
-        await this.rewriteLatestSessionToFallbackModel(fallbackModel);
-        await this.restartRpc();
-        return await this.promptWithFallback(text, onWorkEvent, true);
-      }
-      return this.lastPiEventError;
-    }
+    if (this.lastPiEventError) return this.lastPiEventError;
 
     const last = await this.rpc.send({ type: "get_last_assistant_text" });
     const textOut = typeof last.data?.text === "string" ? last.data.text : null;
@@ -1892,60 +1629,12 @@ class AgentRuntime {
     return textOut ?? "(no assistant text)";
   }
 
-  private async recordActiveSession(): Promise<void> {
-    const sessionFileName = await latestSessionFileName(this.cwd);
-    if (!sessionFileName) return;
-    await writeBridgeActiveSessionFile(this.cwd, sessionFileName);
-    logger.info("bridge_active_session_recorded", { sessionFileName });
-  }
-
   async setCwd(path: string) {
     const next = resolve(this.cwd, path);
     const stat = await Deno.stat(next);
     if (!stat.isDirectory) throw new Error("not a directory");
     this.cwd = next;
-    this.piAgentDir = await ensureBridgePiAgentConfig(this.cwd);
     await this.restartRpc();
-  }
-
-  private async rewriteLatestSessionToFallbackModel(
-    fallbackModel: { provider: string; modelId: string },
-  ) {
-    const sessionDir = resolve(this.cwd, "pi-sessions");
-    let latestFile: string | null = null;
-    let latestMtime = -1;
-    for await (const entry of Deno.readDir(sessionDir)) {
-      if (!entry.isFile || !entry.name.endsWith(".jsonl")) continue;
-      const path = join(sessionDir, entry.name);
-      const stat = await Deno.stat(path);
-      const mtime = stat.mtime?.getTime() ?? 0;
-      if (mtime > latestMtime) {
-        latestMtime = mtime;
-        latestFile = path;
-      }
-    }
-    if (!latestFile) return;
-    const sessionText = await Deno.readTextFile(latestFile);
-    const updated = rewriteSessionModelFallback(
-      sessionText,
-      "openai-codex",
-      "gpt-5.3-codex-spark",
-      fallbackModel,
-    );
-    const updatedAgain = rewriteSessionModelFallback(
-      updated,
-      "openai-codex",
-      "gpt-5.3-codex",
-      fallbackModel,
-    );
-    if (updatedAgain !== sessionText) {
-      await Deno.writeTextFile(latestFile, updatedAgain);
-      logger.warn("Rewrote latest bridge session to fallback model", {
-        latestFile,
-        provider: fallbackModel.provider,
-        modelId: fallbackModel.modelId,
-      });
-    }
   }
 
   async restartSessionRpc() {
@@ -1959,9 +1648,6 @@ class AgentRuntime {
       (event) => this.handleRpcEvent(event),
       this.skillPaths,
       this.attachmentDir,
-      this.piAgentDir,
-      this.forcedProvider,
-      this.forcedModelId,
     );
     await this.rpc.start();
     for (const command of startupRpcCommands()) {
@@ -1976,6 +1662,7 @@ class AgentRuntime {
   getStreaming() {
     return this.isStreaming;
   }
+
 }
 
 async function transcribeSignalVoiceNote(
@@ -2133,9 +1820,7 @@ async function main() {
           reason: "wait_for_one_message_not_ok",
           response: summarizeSendResponse(response),
         });
-        await signal.stop();
-        signal = new PresageInteractiveClient(args.presage);
-        await signal.start();
+        await signal.restart();
         sendQueue.setClient(signal);
         await new Promise((r) => setTimeout(r, args.pollMs));
         continue;
@@ -2198,11 +1883,9 @@ async function main() {
         fallbackText: summarizeLoggedText(fallbackText),
         attachmentCount,
       });
+      sendQueue.resetFinalThrottle();
 
-      const route = chooseBridgeRoute(
-        finalText,
-        activeOp.current?.kind === "prompt",
-      );
+      const route = chooseBridgeRoute(finalText);
       if (route.type === "cli") {
         if (activeOp.current) {
           await sendQueue.sendStatus(
@@ -2219,42 +1902,32 @@ async function main() {
       }
 
       if (route.type === "prompt") {
-        if (activeOp.current) {
-          await sendQueue.sendStatus("Compacting. Send /cancel to stop it.");
-          continue;
+        if (activeOp.current?.kind === "compact") {
+          await sendQueue.sendStatus("Manual compaction in progress; retry shortly.");
+        } else if (activeOp.current?.kind === "prompt") {
+          try {
+            await runtime.steer(finalText);
+            logger.info("steer_forwarded", {
+              text: summarizeLoggedText(finalText),
+              busy: true,
+            });
+          } catch (error) {
+            logger.error("steer_error", {
+              error: summarizeErrorForLog(error),
+            });
+            await sendQueue.sendStatus(
+              `Steer failed: ${errorMessageForSignal(error)}`,
+            );
+          }
+        } else {
+          startPrompt(finalText);
         }
-        startPrompt(finalText);
         if (incoming) {
           void sendQueue.sendReadReceipt(incoming).catch((error) => {
             logger.warn("signal_read_receipt_task_error", {
               error: summarizeErrorForLog(error),
             });
           });
-        }
-        continue;
-      }
-
-      if (route.type === "steer") {
-        try {
-          await runtime.steer(finalText);
-          logger.info("steer_forwarded", {
-            text: summarizeLoggedText(finalText),
-            busy: true,
-          });
-          if (incoming) {
-            void sendQueue.sendReadReceipt(incoming).catch((error) => {
-              logger.warn("signal_read_receipt_task_error", {
-                error: summarizeErrorForLog(error),
-              });
-            });
-          }
-        } catch (error) {
-          logger.error("steer_error", {
-            error: summarizeErrorForLog(error),
-          });
-          await sendQueue.sendStatus(
-            `Steer failed: ${errorMessageForSignal(error)}`,
-          );
         }
         continue;
       }

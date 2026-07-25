@@ -17,11 +17,11 @@ Signal-specific behavior remains at the transport boundary:
 - The attachment-outbox skill describes safe staging behavior.
 - The bridge converts incoming Signal messages and attachments into Pi prompts, monitors the outbox, and delivers replies/files through Presage.
 
-Pi session storage is global. The bridge keeps a small local active-session pointer so it can resume the Signal conversation without maintaining a separate Pi agent directory or mirrored configuration tree.
+Pi session storage is global. The bridge always resumes through global Pi's `--continue` behavior and asks RPC `get_state` for the exact session path when `/cli` needs it. It maintains no local session index or pointer.
 
 ## Simplification
 
-Remove bridge-local Pi agent-directory mirroring, stale-entry cleanup, copied settings, and the explicit legacy shared-provider extension. Remove the hardcoded `npm:@mariozechner/pi-coding-agent` launch path. Existing `pi-sessions` migration or pointer compatibility should preserve the current Signal conversation where practical, but new sessions are created in global Pi session storage.
+Remove bridge-local Pi agent-directory mirroring, stale-entry cleanup, copied settings, the explicit legacy shared-provider extension, local session discovery, and unsupported-model session rewriting. Remove the hardcoded `npm:@mariozechner/pi-coding-agent` launch path. Global Pi is the single source of truth.
 
 ## Error Handling
 

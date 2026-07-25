@@ -10,23 +10,24 @@ import {
   bridgeHelpText,
   buildCliCommand,
   buildPiRpcArgs,
+  buildPiSpawnSpec,
   buildPromptStartLogEvent,
   buildRuntimeVersionsEvent,
   buildSignalSendEndEvent,
+  buildSteeringPromptCommand,
   chooseBridgeRoute,
   classifyIncomingText,
+  drainAttachmentOutbox,
   cliNewSessionStatusText,
-  fallbackModelForPiError,
-  filterPiAgentConfigFiles,
+  finalThrottleWaitMs,
   formatSignalPayload,
   formatTranscribedSignalVoiceNote,
-  latestSessionFileName,
   messageTextForAgent,
   newSessionStatusText,
+  isPromptSettlementEvent,
   piEventErrorSignalMessage,
-  planMissingPiAgentConfigCopies,
-  readBridgeActiveSessionFile,
-  rewriteSessionModelFallback,
+  PresageInteractiveClient,
+  RpcClient,
   shouldConfirmFinalDeliveryReceipt,
   shouldTranscribeSignalVoiceNote,
   startupRpcCommands,
@@ -35,12 +36,179 @@ import {
   summarizeLoggedText,
   summarizeQueuedToolResultsForSignal,
   summarizeSendResponse,
-  syncBridgePiAgentConfig,
   ToolResultForwardThrottle,
   traceLoggingEnabled,
   traceLogPath,
-  writeBridgeActiveSessionFile,
 } from "./main.ts";
+
+function createFakePresageChild() {
+  let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
+  let resolveStatus!: (status: Deno.CommandStatus) => void;
+  const writes: string[] = [];
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const status = new Promise<Deno.CommandStatus>((resolve) => {
+    resolveStatus = resolve;
+  });
+  const stdout = new ReadableStream<Uint8Array>({
+    start(controller) {
+      stdoutController = controller;
+    },
+  });
+  const stdin = new WritableStream<Uint8Array>({
+    write(chunk) {
+      writes.push(decoder.decode(chunk));
+    },
+  });
+  return {
+    child: {
+      stdin,
+      stdout,
+      status,
+      kill: () =>
+        resolveStatus({ success: false, code: 143, signal: "SIGTERM" }),
+    } as unknown as Deno.ChildProcess,
+    writes,
+    respond(response: unknown) {
+      stdoutController.enqueue(encoder.encode(`${JSON.stringify(response)}\n`));
+    },
+    exit(code = 1) {
+      stdoutController.close();
+      resolveStatus({ success: code === 0, code, signal: null });
+    },
+  };
+}
+
+Deno.test("PresageInteractiveClient rejects pending command and restarts after child exit", async () => {
+  const children = [createFakePresageChild(), createFakePresageChild()];
+  let spawnIndex = 0;
+  const client = new PresageInteractiveClient("/fake/presage", {
+    spawn: () => children[spawnIndex++]!.child,
+  });
+
+  await client.start();
+  const pending = client.waitForOneMessage();
+  children[0].exit(1);
+
+  await assertRejects(
+    () => pending,
+    Error,
+    "presage interactive exited with code 1",
+  );
+
+  const recovered = client.waitForOneMessage();
+  children[1].respond({
+    ok: true,
+    command: "wait_for_one_message",
+    details: "no_message",
+  });
+
+  assertEquals(await recovered, {
+    ok: true,
+    command: "wait_for_one_message",
+    details: "no_message",
+  });
+  assertEquals(children[1].writes.length, 1);
+});
+
+Deno.test("PresageInteractiveClient restart centralizes child replacement", async () => {
+  const children = [createFakePresageChild(), createFakePresageChild()];
+  let spawnIndex = 0;
+  const client = new PresageInteractiveClient("/fake/presage", {
+    spawn: () => children[spawnIndex++]!.child,
+  });
+
+  await client.start();
+  await client.restart();
+
+  const response = client.waitForOneMessage();
+  children[1].respond({
+    ok: true,
+    command: "wait_for_one_message",
+    details: "no_message",
+  });
+  assertEquals((await response).ok, true);
+  assertEquals(children[0].writes.length, 0);
+  assertEquals(children[1].writes.length, 1);
+});
+
+Deno.test("RpcClient invokes fatal exit when its active child exits", async () => {
+  const fake = createFakePresageChild();
+  const fatalCodes: number[] = [];
+  const client = new RpcClient("/tmp", () => {}, [], "/tmp", {
+    spawn: () => fake.child,
+    fatalExit: (code) => fatalCodes.push(code),
+  });
+
+  await client.start();
+  fake.exit(1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assertEquals(fatalCodes, [1]);
+});
+
+Deno.test("RpcClient does not invoke fatal exit after intentional stop", async () => {
+  const fake = createFakePresageChild();
+  const fatalCodes: number[] = [];
+  const client = new RpcClient("/tmp", () => {}, [], "/tmp", {
+    spawn: () => fake.child,
+    fatalExit: (code) => fatalCodes.push(code),
+  });
+
+  await client.start();
+  await client.stop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assertEquals(fatalCodes, []);
+});
+
+Deno.test("drainAttachmentOutbox sends and deletes one file at a time", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(join(dir, "b.m4a"), "b");
+    await Deno.writeTextFile(join(dir, "a.m4a"), "a");
+    const sends: string[][] = [];
+    const client = {
+      send(_uuid: string, _message: string, files: string[]) {
+        sends.push(files);
+        return Promise.resolve({ ok: true });
+      },
+    };
+
+    await drainAttachmentOutbox(client, "recipient", dir);
+
+    assertEquals(sends, [[join(dir, "a.m4a")], [join(dir, "b.m4a")]]);
+    assertEquals([...Deno.readDirSync(dir)], []);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("drainAttachmentOutbox stops and preserves files after failure", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    for (const name of ["a.m4a", "b.m4a", "c.m4a"]) {
+      await Deno.writeTextFile(join(dir, name), name);
+    }
+    const sends: string[][] = [];
+    const client = {
+      send(_uuid: string, _message: string, files: string[]) {
+        sends.push(files);
+        return Promise.resolve({ ok: sends.length < 2 });
+      },
+    };
+
+    await drainAttachmentOutbox(client, "recipient", dir);
+
+    assertEquals(sends, [[join(dir, "a.m4a")], [join(dir, "b.m4a")]]);
+    assertEquals(
+      [...Deno.readDirSync(dir)].map((entry) => entry.name).sort(),
+      ["b.m4a", "c.m4a"],
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test("formatSignalPayload preserves long final replies", () => {
   const longMessage = "x".repeat(5000);
@@ -103,6 +271,12 @@ Deno.test("ToolResultForwardThrottle drops queued calls before final reply", () 
   throttle.dropQueued();
 
   assertEquals(throttle.flush(61_000), null);
+});
+
+Deno.test("incoming user activity resets the final-send throttle", () => {
+  assertEquals(finalThrottleWaitMs(null, 50_000), 0);
+  assertEquals(finalThrottleWaitMs(20_000, 40_000), 10_000);
+  assertEquals(finalThrottleWaitMs(40_000, 40_000), 30_000);
 });
 
 Deno.test("startupRpcCommands does not force Pi steering mode", () => {
@@ -355,111 +529,87 @@ Deno.test("classifyIncomingText filters typing/receipt/system/noise", () => {
   assertEquals(classifyIncomingText("hello"), "message");
 });
 
-Deno.test("chooseBridgeRoute routes active normal messages to steer", () => {
-  assertEquals(chooseBridgeRoute("hello", false), { type: "prompt" });
-  assertEquals(chooseBridgeRoute("hello", true), { type: "steer" });
-  assertEquals(chooseBridgeRoute("/new", true), { type: "new" });
-  assertEquals(chooseBridgeRoute("/cancel", true), { type: "cancel" });
-  assertEquals(chooseBridgeRoute("/pwd", false), { type: "prompt" });
-  assertEquals(chooseBridgeRoute("/newton", true), { type: "steer" });
+Deno.test("buildSteeringPromptCommand always allows busy prompt steering", () => {
+  assertEquals(buildSteeringPromptCommand("hello"), {
+    type: "prompt",
+    message: "hello",
+    streamingBehavior: "steer",
+  });
+});
+
+Deno.test("prompt lifecycle settles only on agent_settled", () => {
+  assertEquals(isPromptSettlementEvent({ type: "agent_end" }), false);
+  assertEquals(isPromptSettlementEvent({ type: "agent_settled" }), true);
+});
+
+Deno.test("chooseBridgeRoute sends all normal input through Pi prompt", () => {
+  assertEquals(chooseBridgeRoute("hello"), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("/new"), { type: "new" });
+  assertEquals(chooseBridgeRoute("/cancel"), { type: "cancel" });
+  assertEquals(chooseBridgeRoute("/pwd"), { type: "prompt" });
+  assertEquals(chooseBridgeRoute("/newton"), { type: "prompt" });
 });
 
 Deno.test("chooseBridgeRoute recognizes cli command", () => {
-  assertEquals(chooseBridgeRoute("/cli", false), { type: "cli" });
-  assertEquals(chooseBridgeRoute(" /cli ", true), { type: "cli" });
+  assertEquals(chooseBridgeRoute("/cli"), { type: "cli" });
+  assertEquals(chooseBridgeRoute(" /cli "), { type: "cli" });
 });
 
-Deno.test("buildCliCommand uses exact relative session path", () => {
+Deno.test("buildCliCommand uses exact global session path", () => {
   const command = buildCliCommand({
     cwd: "/repo/signal-agent-bridge",
-    sessionFileName:
-      "2026-06-14T10-06-32-821Z_019ec598-e775-73a2-a3cc-9d3121f2328b.jsonl",
+    sessionPath: "/home/user/.pi/agent/sessions/project/session.jsonl",
   });
   assertEquals(
     command,
-    "cd /repo/signal-agent-bridge && PI_CODING_AGENT_DIR=.pi/agent pi --session pi-sessions/2026-06-14T10-06-32-821Z_019ec598-e775-73a2-a3cc-9d3121f2328b.jsonl",
-  );
-});
-
-Deno.test("buildCliCommand falls back to continue without session file", () => {
-  const command = buildCliCommand({
-    cwd: "/repo/signal-agent-bridge",
-    sessionFileName: null,
-  });
-  assertEquals(
-    command,
-    "cd /repo/signal-agent-bridge && PI_CODING_AGENT_DIR=.pi/agent pi --session-dir ./pi-sessions/ --continue",
+    "cd /repo/signal-agent-bridge && pi --session /home/user/.pi/agent/sessions/project/session.jsonl",
   );
 });
 
 Deno.test("buildCliCommand shell-quotes unsafe paths", () => {
   const command = buildCliCommand({
     cwd: "/repo/with space/signal-agent-bridge",
-    sessionFileName: "file with ' quote.jsonl",
+    sessionPath: "/home/user/session with ' quote.jsonl",
   });
   assertEquals(
     command,
-    "cd '/repo/with space/signal-agent-bridge' && PI_CODING_AGENT_DIR=.pi/agent pi --session 'pi-sessions/file with '\\'' quote.jsonl'",
+    "cd '/repo/with space/signal-agent-bridge' && pi --session '/home/user/session with '\\'' quote.jsonl'",
   );
 });
 
-Deno.test("buildPiRpcArgs resumes explicit saved session when available", () => {
+Deno.test("buildPiRpcArgs uses global sessions and only the bridge extension", () => {
   const args = buildPiRpcArgs({
     cwd: "/repo/signal-agent-bridge",
     skillPaths: ["./skills"],
-    activeSessionFileName: "active.jsonl",
   });
 
-  assertEquals(args.includes("--continue"), false);
+  assertEquals(args.slice(0, 3), ["--mode", "rpc", "--continue"]);
   assertEquals(args.includes("--session-dir"), false);
-  assertEquals(args.slice(0, 8), [
-    "run",
-    "-A",
-    "npm:@mariozechner/pi-coding-agent",
-    "--mode",
-    "rpc",
-    "--session",
-    "pi-sessions/active.jsonl",
-    "--extension",
-  ]);
+  assertEquals(args.includes("npm:@mariozechner/pi-coding-agent"), false);
+  assertEquals(
+    args.includes(
+      "/repo/signal-agent-bridge/.pi/extensions/chat-control-ext.ts",
+    ),
+    true,
+  );
+  assertEquals(
+    args.includes(
+      "/repo/signal-agent-bridge/.pi/extensions/pi-shared-provider.ts",
+    ),
+    false,
+  );
 });
 
-Deno.test("buildPiRpcArgs falls back to continue without saved session", () => {
-  const args = buildPiRpcArgs({
+Deno.test("Pi spawn uses global executable without agent-dir override", () => {
+  const spec = buildPiSpawnSpec({
+    args: ["--mode", "rpc", "--continue"],
     cwd: "/repo/signal-agent-bridge",
-    skillPaths: [],
-    activeSessionFileName: null,
+    attachmentDir: "/tmp/outbox",
   });
-
-  assertEquals(args.includes("--session-dir"), true);
-  assertEquals(args.includes("./pi-sessions/"), true);
-  assertEquals(args.includes("--continue"), true);
-});
-
-Deno.test("bridge active session file stores only safe jsonl basenames", async () => {
-  const dir = await Deno.makeTempDir();
-  await writeBridgeActiveSessionFile(dir, "session.jsonl");
-  assertEquals(await readBridgeActiveSessionFile(dir), "session.jsonl");
-
-  await writeBridgeActiveSessionFile(dir, "../bad.jsonl");
-  assertEquals(await readBridgeActiveSessionFile(dir), null);
-});
-
-Deno.test("latestSessionFileName returns newest jsonl file", async () => {
-  const dir = await Deno.makeTempDir();
-  const sessionDir = `${dir}/pi-sessions`;
-  await Deno.mkdir(sessionDir);
-  await Deno.writeTextFile(`${sessionDir}/old.jsonl`, "old");
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  await Deno.writeTextFile(`${sessionDir}/new.jsonl`, "new");
-  await Deno.writeTextFile(`${sessionDir}/ignore.txt`, "ignore");
-
-  assertEquals(await latestSessionFileName(dir), "new.jsonl");
-});
-
-Deno.test("latestSessionFileName returns null when missing", async () => {
-  const dir = await Deno.makeTempDir();
-  assertEquals(await latestSessionFileName(dir), null);
+  assertEquals(spec.command, "pi");
+  assertEquals(spec.options.args, ["--mode", "rpc", "--continue"]);
+  assertEquals(spec.options.env?.ATTACHMENT_DIR, "/tmp/outbox");
+  assertEquals("PI_CODING_AGENT_DIR" in (spec.options.env ?? {}), false);
 });
 
 Deno.test("cliNewSessionStatusText is separate from command", () => {
@@ -523,21 +673,6 @@ Deno.test("messageTextForAgent handles text and all attachment refs", () => {
   );
 });
 
-Deno.test("filterPiAgentConfigFiles keeps only .json files", () => {
-  assertEquals(
-    filterPiAgentConfigFiles([
-      "/home/taras/.pi/agent/auth.json",
-      "/home/taras/.pi/agent/settings.json",
-      "/home/taras/.pi/agent/models.jsonc",
-      "/home/taras/.pi/agent/notes.txt",
-    ]),
-    [
-      "/home/taras/.pi/agent/auth.json",
-      "/home/taras/.pi/agent/settings.json",
-    ],
-  );
-});
-
 Deno.test("shouldTranscribeSignalVoiceNote matches audio-only single attachment with no text", () => {
   assertEquals(
     shouldTranscribeSignalVoiceNote({
@@ -587,70 +722,6 @@ Deno.test("formatTranscribedSignalVoiceNote appends provenance marker after tran
   );
 });
 
-Deno.test("planMissingPiAgentConfigCopies copies only missing json files", () => {
-  assertEquals(
-    planMissingPiAgentConfigCopies(
-      ["auth.json", "settings.json", "notes.txt", "models.jsonc"],
-      new Set(["settings.json"]),
-    ),
-    ["auth.json"],
-  );
-});
-
-Deno.test("syncBridgePiAgentConfig symlinks global entries and refreshes divergent local settings.json", async () => {
-  const globalDir = await Deno.makeTempDir();
-  const bridgeDir = await Deno.makeTempDir();
-
-  const authPath = join(globalDir, "auth.json");
-  await Deno.writeTextFile(authPath, '{"token":"abc"}\n');
-
-  const gitDir = join(globalDir, "git");
-  await Deno.mkdir(gitDir, { recursive: true });
-  await Deno.writeTextFile(join(gitDir, "package.json"), "{}\n");
-
-  const globalSettingsPath = join(globalDir, "settings.json");
-  await Deno.writeTextFile(globalSettingsPath, '{"global":true}\n');
-
-  const bridgeSettingsPath = join(bridgeDir, "settings.json");
-  await Deno.writeTextFile(bridgeSettingsPath, '{"local":true}\n');
-
-  await syncBridgePiAgentConfig(globalDir, bridgeDir);
-
-  const authInfo = await Deno.lstat(join(bridgeDir, "auth.json"));
-  assertEquals(authInfo.isSymlink, true);
-  const actualAuthTarget = resolve(
-    dirname(join(bridgeDir, "auth.json")),
-    await Deno.readLink(join(bridgeDir, "auth.json")),
-  );
-  assertEquals(actualAuthTarget, resolve(join(globalDir, "auth.json")));
-
-  const gitInfo = await Deno.lstat(join(bridgeDir, "git"));
-  assertEquals(gitInfo.isSymlink, true);
-  const gitTarget = resolve(
-    dirname(join(bridgeDir, "git")),
-    await Deno.readLink(join(bridgeDir, "git")),
-  );
-  assertEquals(gitTarget, resolve(join(globalDir, "git")));
-
-  const refreshedSettings = await Deno.readTextFile(bridgeSettingsPath);
-  assertEquals(refreshedSettings, '{"global":true}\n');
-});
-
-Deno.test("syncBridgePiAgentConfig removes stale bridge-local entries", async () => {
-  const globalDir = await Deno.makeTempDir();
-  const bridgeDir = await Deno.makeTempDir();
-
-  await Deno.writeTextFile(join(globalDir, "auth.json"), '{"token":"abc"}\n');
-  await Deno.writeTextFile(join(bridgeDir, "stale.txt"), "stale\n");
-
-  await syncBridgePiAgentConfig(globalDir, bridgeDir);
-
-  await assertExists(join(bridgeDir, "auth.json"));
-  await assertRejects(async () => {
-    await Deno.lstat(join(bridgeDir, "stale.txt"));
-  });
-});
-
 Deno.test("piEventErrorSignalMessage extracts model error detail for Signal", () => {
   const msg = piEventErrorSignalMessage({
     type: "agent_end",
@@ -664,48 +735,6 @@ Deno.test("piEventErrorSignalMessage extracts model error detail for Signal", ()
     msg,
     "The 'gpt-5.3-codex-spark' model is not supported when using Codex with a ChatGPT account.",
   );
-});
-
-Deno.test("fallbackModelForPiError selects fallback model from bridge-local settings", async () => {
-  const dir = await Deno.makeTempDir();
-  await Deno.mkdir(join(dir, ".pi", "agent"), { recursive: true });
-  await Deno.writeTextFile(
-    join(dir, ".pi", "agent", "settings.json"),
-    JSON.stringify({
-      defaultProvider: "local-provider",
-      defaultModel: "local-model",
-    }),
-  );
-
-  const result = await fallbackModelForPiError(
-    "The 'gpt-5.3-codex-spark' model is not supported when using Codex with a ChatGPT account.",
-    dir,
-  );
-
-  assertEquals(result, { provider: "local-provider", modelId: "local-model" });
-});
-
-Deno.test("fallbackModelForPiError ignores unrelated pi errors", async () => {
-  const result = await fallbackModelForPiError("something else failed");
-  assertEquals(result, null);
-});
-
-Deno.test("fallbackModelForPiError returns null when settings file missing", async () => {
-  // This test would require mocking file system - skip for now
-  // The function will return null if file doesn't exist or lacks required fields
-});
-
-Deno.test("rewriteSessionModelFallback rewrites saved model_change to fallback model", () => {
-  const updated = rewriteSessionModelFallback(
-    '{"type":"model_change","provider":"openai-codex","modelId":"gpt-5.3-codex-spark"}\n' +
-      '{"message":{"provider":"openai-codex","model":"gpt-5.3-codex-spark"}}\n',
-    "openai-codex",
-    "gpt-5.3-codex-spark",
-    { provider: "openai-codex", modelId: "gpt-5.4" },
-  );
-  assertEquals(updated.includes('"modelId":"gpt-5.4"'), true);
-  assertEquals(updated.includes('"model":"gpt-5.4"'), true);
-  assertEquals(updated.includes("gpt-5.3-codex-spark"), false);
 });
 
 Deno.test("bridgeErrorSignalMessage does not forward sync errors to Signal", () => {

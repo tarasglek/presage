@@ -16,13 +16,11 @@ The bridge is designed to run as a systemd user service.
 
 ## Runtime
 
-The bridge launches pi as a subprocess in RPC mode using the canonical Deno npm entrypoint.
+The bridge launches the installed global `pi` executable in RPC mode. Pi uses its normal global config, authentication, packages, extensions, skills, models, and sessions. The bridge adds its local chat-control extension and Signal-specific skills explicitly.
 
-Pi config is isolated under `signal-agent-bridge/.pi/agent/` via `PI_CODING_AGENT_DIR`. On startup, the bridge mirrors the global `~/.pi/agent` config directory into the bridge-local `.pi/agent`, creating symlinks for all entries except `settings.json`, which stays local.
+It also exports `ATTACHMENT_DIR` to the Pi process (default: `./attachment-outbox`) so skills can stage outgoing files for Signal delivery.
 
-It also exports `ATTACHMENT_DIR` to the pi process (default: `./attachment-outbox`) so skills can stage outgoing files for Signal delivery.
-
-`deno run -A npm:@mariozechner/pi-coding-agent --mode rpc --session-dir ./pi-sessions/ --continue`
+`pi --mode rpc --continue --extension ./.pi/extensions/chat-control-ext.ts --skill ./skills`
 
 ## Controls in Signal
 
@@ -45,7 +43,7 @@ Default operator logging is journald-first and content-safe.
 In normal mode:
 - journald shows compact operator events such as `incoming_message_accepted`, `prompt_start`, `prompt_agent_end`, `prompt_work_queue_drained`, `prompt_end`, `tool_result_forwarded`, `signal_send_start`, `signal_send_end`, and `bridge_error`
 - journald does not include raw user text, raw assistant text, raw tool output, raw Pi RPC lines, or raw Presage JSON lines
-- transcript content remains in `pi-sessions/*.jsonl`
+- transcript content remains in Pi's global `~/.pi/agent/sessions/` storage
 
 Optional trace mode:
 - enable with `SIGNAL_AGENT_TRACE_LOG=1`

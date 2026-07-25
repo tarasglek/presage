@@ -1,1 +1,0 @@
-/home/taras/.pi/agent/extensions/pi-shared-provider.ts

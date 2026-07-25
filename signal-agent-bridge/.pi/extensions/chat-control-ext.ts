@@ -43,43 +43,6 @@ function modelLabel(model: any): string {
   return `${model.provider ?? "unknown"}/${model.id ?? "unknown"}`;
 }
 
-export async function switchSessionExplicit(ctx: any, sessionPath: string) {
-  const before = ctx.sessionManager?.getSessionFile?.();
-
-  if (typeof ctx.switchSession !== "function") {
-    return {
-      content: [{
-        type: "text" as const,
-        text: "Session switching is unavailable in this context",
-      }],
-      details: {
-        success: false,
-        reason: "switch_session_unavailable",
-        before,
-        requested: sessionPath,
-      },
-    };
-  }
-
-  const result = await ctx.switchSession(sessionPath);
-  const cancelled = result?.cancelled === true;
-
-  return {
-    content: [{
-      type: "text" as const,
-      text: cancelled
-        ? `Session switch cancelled: ${sessionPath}`
-        : `Session switched: ${before ?? "none"} -> ${sessionPath}`,
-    }],
-    details: {
-      success: !cancelled,
-      cancelled,
-      before,
-      requested: sessionPath,
-    },
-  };
-}
-
 export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "agent_llm_get",
@@ -141,18 +104,6 @@ export default function (pi: ExtensionAPI) {
           requested: params,
         },
       };
-    },
-  });
-
-  pi.registerTool({
-    name: "agent_session_set",
-    label: "Set agent session",
-    description: "Switch to an explicit session file path",
-    parameters: Type.Object({
-      sessionPath: Type.String(),
-    }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      return await switchSessionExplicit(ctx, params.sessionPath);
     },
   });
 
